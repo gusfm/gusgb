@@ -78,7 +78,7 @@ add_executable(cart_test
     test/cartridge/mbc3.c
     test/cartridge/main.c
     )
-add_test(test cart_test)
+add_test(cart_test cart_test)
 
 add_executable(cpu_test
     $<TARGET_OBJECTS:gbas_objs>
@@ -95,4 +95,4 @@ add_executable(cpu_test
     test/cpu/cpu_test.c
     test/cpu/main.c
     )
-add_test(test cart_test)
+add_test(cpu_test cpu_test)

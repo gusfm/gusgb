@@ -173,7 +173,6 @@ static token_t *read_char(lex_t *l, char c)
     str_t *str = str_create();
     for (;;) {
         c = lex_readc(l);
-        printf("c=%d\n", c);
         if (c == '\'' || c == '\0') {
             break;
         }
