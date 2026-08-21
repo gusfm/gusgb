@@ -53,20 +53,24 @@ target_link_libraries(gusgb
 add_executable(objdump
     src/objdump/objdump.c)
 
-# gbas
+# gbas: RGBDS-compatible assembler
 add_library(gbas_objs OBJECT
-    src/utils/list.c
-    src/as/str.c
-    src/as/token.c
-    src/as/lex.c
-    src/as/op_enc.c
+    src/as/source.c
+    src/as/ctx.c
+    src/as/tok.c
+    src/as/lexer.c
+    src/as/pstream.c
+    src/as/symtab.c
+    src/as/expr.c
+    src/as/image.c
+    src/as/optab.c
     src/as/parser.c
+    src/as/main.c
 )
 
 add_executable(gbas
     $<TARGET_OBJECTS:gbas_objs>
-    src/as/cart.c
-    src/as/main.c
+    src/as/gbas_main.c
 )
 
 enable_testing()
@@ -82,6 +86,7 @@ add_test(cart_test cart_test)
 
 add_executable(cpu_test
     $<TARGET_OBJECTS:gbas_objs>
+    test/as/asm.c
     src/clock.c
     src/interrupt.c
     src/timer.c
@@ -90,28 +95,18 @@ add_executable(cpu_test
     src/cpu_ext_ops.c
     src/cpu.c
     test/cpu/mmu_mock.c
-    test/cpu/asm.c
-    test/cpu/parser_test.c
     test/cpu/cpu_test.c
     test/cpu/main.c
     )
 add_test(cpu_test cpu_test)
 
-# gbas (rewrite in progress): string-based lexer, context stack, RGBDS dialect
-add_library(gbas_new_objs OBJECT
-    src/as/source.c
-    src/as/ctx.c
-    src/as/tok.c
-    src/as/lexer.c
-    src/as/pstream.c
-    src/as/symtab.c
-    src/as/expr.c
-)
-
 add_executable(as_test
-    $<TARGET_OBJECTS:gbas_new_objs>
+    $<TARGET_OBJECTS:gbas_objs>
+    test/as/asm.c
     test/as/lex_test.c
     test/as/expr_test.c
+    test/as/insn_test.c
+    test/as/directive_test.c
     test/as/main.c
     )
 add_test(as_test as_test)

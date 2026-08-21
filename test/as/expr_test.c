@@ -68,7 +68,7 @@ static int eval_is(const char *src, long expected)
 {
     exprfix_t f;
     ASSERT(fix_init(&f, src) == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     if (f.e == NULL) {
         printf("    \"%s\": parse failed\n", src);
         fix_free(&f);
@@ -97,7 +97,7 @@ static int parse_fails(const char *src)
 {
     exprfix_t f;
     ASSERT(fix_init(&f, src) == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     int failed = (f.e == NULL);
     fix_free(&f);
     if (!failed) {
@@ -112,7 +112,7 @@ static int eval_status(const char *src, expr_status_t want)
 {
     exprfix_t f;
     ASSERT(fix_init(&f, src) == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     ASSERT(f.e != NULL);
     expr_eval_t ev;
     expr_eval_init(&ev, f.st);
@@ -212,7 +212,7 @@ static int symbol_test(void)
     exprfix_t f;
     ASSERT(fix_init(&f, "Base + 4") == 0);
     ASSERT(def_const(&f, "Base", 0x100) == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     ASSERT(f.e != NULL);
     expr_eval_t ev;
     expr_eval_init(&ev, f.st);
@@ -224,7 +224,7 @@ static int symbol_test(void)
     /* Symbol names are case-sensitive. */
     ASSERT(fix_init(&f, "base") == 0);
     ASSERT(def_const(&f, "Base", 1) == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     ASSERT(f.e != NULL);
     expr_eval_init(&ev, f.st);
     ASSERT(expr_eval(f.e, &ev, &got) == EXPR_UNDEFINED);
@@ -240,7 +240,7 @@ static int forward_reference_test(void)
      */
     exprfix_t f;
     ASSERT(fix_init(&f, "Later + 2") == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     ASSERT(f.e != NULL);
 
     expr_eval_t ev;
@@ -262,7 +262,7 @@ static int def_test(void)
     exprfix_t f;
     ASSERT(fix_init(&f, "DEF(Present)") == 0);
     ASSERT(def_const(&f, "Present", 7) == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     ASSERT(f.e != NULL);
     expr_eval_t ev;
     expr_eval_init(&ev, f.st);
@@ -281,7 +281,7 @@ static int bank_test(void)
     exprfix_t f;
     ASSERT(fix_init(&f, "BANK(Code)") == 0);
     ASSERT(def_label(&f, "Code", 0x150) == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     ASSERT(f.e != NULL);
     expr_eval_t ev;
     expr_eval_init(&ev, f.st);
@@ -296,7 +296,7 @@ static int pc_test(void)
 {
     exprfix_t f;
     ASSERT(fix_init(&f, "$150 - @") == 0);
-    f.e = expr_parse(&f.ps, &f.lx);
+    f.e = expr_parse(&f.ps, &f.lx, NULL);
     ASSERT(f.e != NULL);
 
     expr_eval_t ev;

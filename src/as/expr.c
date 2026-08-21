@@ -91,10 +91,32 @@ static int binop_prec(tok_type_t t)
 
 /* ------------------------------------------------------------- parsing */
 
-static expr_t *parse_binary(pstream_t *ps, lexer_t *lx, int min_prec);
+static expr_t *parse_binary(pstream_t *ps, lexer_t *lx, const char *scope, int min_prec);
+
+/*
+ * Build a symbol-reference node, qualifying a local label with the enclosing
+ * global label so that '.loop' in two different routines are distinct symbols.
+ */
+static expr_t *make_sym_ref(const tok_t *n, const char *scope)
+{
+    if (n->type != TOK_LOCAL || scope == NULL) {
+        return expr_new_named(EX_SYM, n, n->sval, n->len);
+    }
+    size_t slen = strlen(scope);
+    char *full = malloc(slen + (size_t)n->len + 1);
+    if (full == NULL) {
+        return NULL;
+    }
+    memcpy(full, scope, slen);
+    memcpy(full + slen, n->sval, (size_t)n->len);
+    full[slen + (size_t)n->len] = '\0';
+    expr_t *e = expr_new_named(EX_SYM, n, full, (int)(slen + (size_t)n->len));
+    free(full);
+    return e;
+}
 
 /* FUNC ( expr ) -- HIGH and LOW take an expression. */
-static expr_t *parse_unary_func(pstream_t *ps, lexer_t *lx, int op)
+static expr_t *parse_unary_func(pstream_t *ps, lexer_t *lx, const char *scope, int op)
 {
     tok_t *kw = ps_next(ps);
     expr_t *e = expr_new(EX_UNARY, kw);
@@ -107,7 +129,7 @@ static expr_t *parse_unary_func(pstream_t *ps, lexer_t *lx, int op)
         expr_destroy(e);
         return NULL;
     }
-    e->lhs = parse_binary(ps, lx, 1);
+    e->lhs = parse_binary(ps, lx, scope, 1);
     if (e->lhs == NULL || !ps_expect(ps, ')')) {
         expr_destroy(e);
         return NULL;
@@ -116,7 +138,7 @@ static expr_t *parse_unary_func(pstream_t *ps, lexer_t *lx, int op)
 }
 
 /* FUNC ( symbol ) -- DEF and BANK take a symbol name, not a value. */
-static expr_t *parse_symbol_func(pstream_t *ps, lexer_t *lx, expr_kind_t kind)
+static expr_t *parse_symbol_func(pstream_t *ps, lexer_t *lx, const char *scope, expr_kind_t kind)
 {
     tok_t *kw = ps_next(ps);
     tok_destroy(kw);
@@ -129,7 +151,10 @@ static expr_t *parse_symbol_func(pstream_t *ps, lexer_t *lx, expr_kind_t kind)
         tok_destroy(name);
         return NULL;
     }
-    expr_t *e = expr_new_named(kind, name, name->sval, name->len);
+    expr_t *e = make_sym_ref(name, scope);
+    if (e != NULL) {
+        e->kind = kind;
+    }
     tok_destroy(name);
     if (e == NULL || !ps_expect(ps, ')')) {
         expr_destroy(e);
@@ -138,7 +163,7 @@ static expr_t *parse_symbol_func(pstream_t *ps, lexer_t *lx, expr_kind_t kind)
     return e;
 }
 
-static expr_t *parse_primary(pstream_t *ps, lexer_t *lx)
+static expr_t *parse_primary(pstream_t *ps, lexer_t *lx, const char *scope)
 {
     tok_t *t = ps_peek(ps);
 
@@ -155,7 +180,7 @@ static expr_t *parse_primary(pstream_t *ps, lexer_t *lx)
         case TOK_IDENT:
         case TOK_LOCAL: {
             tok_t *n = ps_next(ps);
-            expr_t *e = expr_new_named(EX_SYM, n, n->sval, n->len);
+            expr_t *e = make_sym_ref(n, scope);
             tok_destroy(n);
             return e;
         }
@@ -167,7 +192,7 @@ static expr_t *parse_primary(pstream_t *ps, lexer_t *lx)
         }
         case '(': {
             tok_destroy(ps_next(ps));
-            expr_t *e = parse_binary(ps, lx, 1);
+            expr_t *e = parse_binary(ps, lx, scope, 1);
             if (e == NULL || !ps_expect(ps, ')')) {
                 expr_destroy(e);
                 return NULL;
@@ -175,13 +200,13 @@ static expr_t *parse_primary(pstream_t *ps, lexer_t *lx)
             return e;
         }
         case TOK_KW_HIGH:
-            return parse_unary_func(ps, lx, TOK_KW_HIGH);
+            return parse_unary_func(ps, lx, scope, TOK_KW_HIGH);
         case TOK_KW_LOW:
-            return parse_unary_func(ps, lx, TOK_KW_LOW);
+            return parse_unary_func(ps, lx, scope, TOK_KW_LOW);
         case TOK_KW_DEF:
-            return parse_symbol_func(ps, lx, EX_DEF);
+            return parse_symbol_func(ps, lx, scope, EX_DEF);
         case TOK_KW_BANK:
-            return parse_symbol_func(ps, lx, EX_BANK);
+            return parse_symbol_func(ps, lx, scope, EX_BANK);
         default:
             break;
     }
@@ -192,7 +217,7 @@ static expr_t *parse_primary(pstream_t *ps, lexer_t *lx)
     return NULL;
 }
 
-static expr_t *parse_unary(pstream_t *ps, lexer_t *lx)
+static expr_t *parse_unary(pstream_t *ps, lexer_t *lx, const char *scope)
 {
     tok_t *t = ps_peek(ps);
     int op = (int)t->type;
@@ -205,19 +230,19 @@ static expr_t *parse_unary(pstream_t *ps, lexer_t *lx)
             return NULL;
         }
         e->op = op;
-        e->lhs = parse_unary(ps, lx);
+        e->lhs = parse_unary(ps, lx, scope);
         if (e->lhs == NULL) {
             expr_destroy(e);
             return NULL;
         }
         return e;
     }
-    return parse_primary(ps, lx);
+    return parse_primary(ps, lx, scope);
 }
 
-static expr_t *parse_binary(pstream_t *ps, lexer_t *lx, int min_prec)
+static expr_t *parse_binary(pstream_t *ps, lexer_t *lx, const char *scope, int min_prec)
 {
-    expr_t *lhs = parse_unary(ps, lx);
+    expr_t *lhs = parse_unary(ps, lx, scope);
     if (lhs == NULL) {
         return NULL;
     }
@@ -239,7 +264,7 @@ static expr_t *parse_binary(pstream_t *ps, lexer_t *lx, int min_prec)
         node->op = optype;
         node->lhs = lhs;
         /* prec + 1 makes every level left-associative. */
-        node->rhs = parse_binary(ps, lx, prec + 1);
+        node->rhs = parse_binary(ps, lx, scope, prec + 1);
         if (node->rhs == NULL) {
             expr_destroy(node);
             return NULL;
@@ -249,9 +274,9 @@ static expr_t *parse_binary(pstream_t *ps, lexer_t *lx, int min_prec)
     return lhs;
 }
 
-expr_t *expr_parse(pstream_t *ps, lexer_t *lx)
+expr_t *expr_parse(pstream_t *ps, lexer_t *lx, const char *local_scope)
 {
-    return parse_binary(ps, lx, 1);
+    return parse_binary(ps, lx, local_scope, 1);
 }
 
 /* ---------------------------------------------------------- evaluation */

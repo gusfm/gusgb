@@ -15,6 +15,7 @@ typedef struct {
     int tok_col;
     const char *tok_file;
     const char *last_pos; /* end of the most recently exhausted context */
+    int quiet;            /* suppress diagnostic output; errors are still counted */
 } lexer_t;
 
 void lexer_init(lexer_t *l, source_set_t *ss);

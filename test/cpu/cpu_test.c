@@ -1,14 +1,29 @@
 #include <stdint.h>
-#include "as/op_enc.h"
-#include "asm.h"
+#include <string.h>
+#include "as/asm.h"
 #include "clock.h"
 #include "cpu.h"
 #include "ut.h"
 
 static uint8_t memory[0x10];
-static int mem_pos;
 
 extern cpu_t CPU;
+
+/* Register selectors for the checks below. */
+typedef enum {
+    REG_A,
+    REG_F,
+    REG_B,
+    REG_C,
+    REG_D,
+    REG_E,
+    REG_H,
+    REG_L,
+    REG_AF,
+    REG_BC,
+    REG_DE,
+    REG_HL,
+} reg_t;
 
 void cpu_test(void);
 
@@ -46,8 +61,8 @@ static int get_cpu_reg(reg_t reg)
 
 static int test_reg(const char *src, int reg, int val, int flags)
 {
-    mem_pos = 0;
-    ASSERT(asm_to_opcode(src, memory, sizeof(memory)) == 0);
+    memset(memory, 0, sizeof(memory));
+    ASSERT(as_assemble(src, 0, memory, sizeof(memory), NULL) == 0);
     cpu_execute(memory[0]);
     ASSERT_EQ(val, get_cpu_reg(reg));
     ASSERT_EQ(flags, (int)CPU.reg.f);

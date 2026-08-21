@@ -14,6 +14,7 @@ void lexer_init(lexer_t *l, source_set_t *ss)
     l->tok_col = 1;
     l->tok_file = NULL;
     l->last_pos = NULL;
+    l->quiet = 0;
 }
 
 void lexer_finish(lexer_t *l)
@@ -455,6 +456,9 @@ tok_t *lexer_next(lexer_t *l)
 void lexer_error_at(lexer_t *l, const tok_t *t, const char *fmt, ...)
 {
     l->nerrors++;
+    if (l->quiet) {
+        return;
+    }
 
     fprintf(stderr, "%s:%d:%d: error: ", t->file ? t->file : "<input>", t->line, t->col);
     va_list ap;

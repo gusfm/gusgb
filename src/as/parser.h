@@ -1,29 +1,38 @@
-#ifndef PARSER_H
-#define PARSER_H
+#ifndef GBAS_PARSER_H
+#define GBAS_PARSER_H
 
-#include "lex.h"
-#include "utils/list.h"
+#include "image.h"
+#include "lexer.h"
+#include "pstream.h"
+#include "symtab.h"
 
-enum {
-    PARSER_OK,
-    PARSER_ERR_CMD,
-    PARSER_ERR_SYNTAX,
-    PARSER_ERR_NUMBER,
-    PARSER_ERR_NUMBER_S8,
-    PARSER_ERR_NUMBER_FF00,
-    PARSER_ERR_INVALID_LABEL,
-};
+#define PARSER_MAX_ERRORS 20
 
 typedef struct {
-    lex_t l;
-    token_t *saved_tok;
-    list_t *label_list;
-    list_t *jump_list;
+    lexer_t *lx;
+    pstream_t ps;
+    symtab_t *st;
+    image_t *im;
+    char *cur_global; /* enclosing global label, for .local scoping; owned */
+    /*
+     * INCLUDE cannot switch contexts mid-statement: the parser still holds
+     * the including file's end-of-line as lookahead, and pushing first would
+     * attribute the included file's first token to the parent's statement.
+     * The path is parked here and pushed once the statement is complete.
+     */
+    char *pending_include;
+    const char *pending_include_from;
+    int nerrors;
 } parser_t;
 
-int parser_init(parser_t *p, FILE *input, FILE *output);
+void parser_init(parser_t *p, lexer_t *lx, symtab_t *st, image_t *im);
 void parser_finish(parser_t *p);
-int parser_exec(parser_t *p);
-void parser_print_error(parser_t *p, int error);
 
-#endif /* PARSER_H */
+/*
+ * Parse the whole input, emitting into the image. Errors are reported as
+ * they are found and parsing resumes at the next line, up to
+ * PARSER_MAX_ERRORS. Returns the number of errors.
+ */
+int parser_run(parser_t *p);
+
+#endif /* GBAS_PARSER_H */

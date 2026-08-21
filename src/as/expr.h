@@ -57,8 +57,13 @@ typedef struct {
     const expr_t *err_at;
 } expr_eval_t;
 
-/* Parse one expression. Returns NULL after reporting a syntax error. */
-expr_t *expr_parse(pstream_t *ps, lexer_t *lx);
+/*
+ * Parse one expression. `local_scope` is the name of the enclosing global
+ * label, used to qualify .local references ('.loop' under 'Entry' becomes
+ * 'Entry.loop'); NULL means local labels are taken at face value.
+ * Returns NULL after reporting a syntax error.
+ */
+expr_t *expr_parse(pstream_t *ps, lexer_t *lx, const char *local_scope);
 
 void expr_destroy(expr_t *e);
 

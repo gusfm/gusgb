@@ -1,1201 +1,656 @@
 #include "parser.h"
-
-#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "op_enc.h"
+#include "optab.h"
 
-#define MAX_LABEL_LENGTH 32
-
-#define CHK(f)               \
-    do {                     \
-        int rv = f;          \
-        if (rv != PARSER_OK) \
-            return rv;       \
-    } while (0)
-
-typedef enum {
-    JUMP_JP,
-    JUMP_JR,
-} jump_type_t;
-
-typedef struct {
-    char *str;
-    unsigned int addr;
-} label_t;
-
-typedef struct {
-    jump_type_t type;
-    char *label;
-    unsigned int addr;
-} jump_t;
-
-int parser_init(parser_t *p, FILE *input, FILE *output)
+void parser_init(parser_t *p, lexer_t *lx, symtab_t *st, image_t *im)
 {
-    lex_init(&p->l, input);
-    op_enc_init(output);
-    p->saved_tok = NULL;
-    p->label_list = list_create();
-    p->jump_list = list_create();
-    return 0;
+    p->lx = lx;
+    p->st = st;
+    p->im = im;
+    p->cur_global = NULL;
+    p->pending_include = NULL;
+    p->pending_include_from = NULL;
+    p->nerrors = 0;
+    ps_init(&p->ps, lx);
 }
 
 void parser_finish(parser_t *p)
 {
-    while (!list_empty(p->label_list)) {
-        label_t *label = list_remove(p->label_list, list_get_first(p->label_list));
-        free(label->str);
-        free(label);
-    }
-    list_destroy(p->label_list);
-    while (!list_empty(p->jump_list)) {
-        jump_t *jump = list_remove(p->jump_list, list_get_first(p->jump_list));
-        free(jump->label);
-        free(jump);
-    }
-    list_destroy(p->jump_list);
+    ps_finish(&p->ps);
+    free(p->cur_global);
+    free(p->pending_include);
+    p->cur_global = NULL;
+    p->pending_include = NULL;
 }
 
-static void parser_label_insert(parser_t *p, char *str, unsigned int addr)
+static void perror_at(parser_t *p, const tok_t *t, const char *fmt, ...)
 {
-    label_t *label = malloc(sizeof(label_t));
-    label->str = str;
-    label->addr = addr;
-    list_insert(p->label_list, label);
+    va_list ap;
+    char msg[256];
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    lexer_error_at(p->lx, t, "%s", msg);
+    p->nerrors++;
 }
 
-static unsigned int parser_search_label(parser_t *p, char *str, unsigned int *jump_addr)
+/*
+ * A token's position, copied out before the token is consumed. Parsing an
+ * expression destroys the tokens it reads, so anything that needs to report
+ * against the operand's position must snapshot it first.
+ */
+typedef struct {
+    const char *file;
+    int line;
+    int col;
+} srcpos_t;
+
+static srcpos_t pos_of(const tok_t *t)
 {
-    node_t *node = list_get_first(p->label_list);
-    while (node != NULL) {
-        label_t *label = node->data;
-        if (strncmp(str, label->str, MAX_LABEL_LENGTH) == 0) {
-            *jump_addr = label->addr;
-            return PARSER_OK;
+    srcpos_t p = {t->file, t->line, t->col};
+    return p;
+}
+
+/* Report an error at a saved position. */
+static void perror_pos(parser_t *p, srcpos_t at, const char *fmt, ...)
+{
+    va_list ap;
+    char msg[256];
+    tok_t t;
+
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    memset(&t, 0, sizeof(t));
+    t.type = TOK_NUM;
+    t.sval = "";
+    t.file = at.file;
+    t.line = at.line;
+    t.col = at.col;
+    lexer_error_at(p->lx, &t, "%s", msg);
+    p->nerrors++;
+}
+
+/* Qualify a .local name with the enclosing global label. Caller frees. */
+static char *qualify(parser_t *p, const tok_t *name)
+{
+    if (name->type != TOK_LOCAL || p->cur_global == NULL) {
+        char *s = malloc((size_t)name->len + 1);
+        if (s != NULL) {
+            memcpy(s, name->sval, (size_t)name->len);
+            s[name->len] = '\0';
         }
-        node = node->next;
+        return s;
     }
-    fprintf(stderr, "error: invalid label: %s\n", str);
-    return PARSER_ERR_INVALID_LABEL;
+    size_t glen = strlen(p->cur_global);
+    char *s = malloc(glen + (size_t)name->len + 1);
+    if (s != NULL) {
+        memcpy(s, p->cur_global, glen);
+        memcpy(s + glen, name->sval, (size_t)name->len);
+        s[glen + (size_t)name->len] = '\0';
+    }
+    return s;
 }
 
-static void parser_jump_insert(parser_t *p, char *label, unsigned int addr, jump_type_t type)
+/* --------------------------------------------------------------- labels */
+
+static int define_label(parser_t *p, const tok_t *name, int exported)
 {
-    jump_t *jump = malloc(sizeof(jump_t));
-    jump->type = type;
-    jump->label = label;
-    jump->addr = addr;
-    list_insert(p->jump_list, jump);
+    char *full = qualify(p, name);
+    if (full == NULL) {
+        return -1;
+    }
+    sym_t *s = symtab_intern(p->st, full, (int)strlen(full));
+    if (s == NULL) {
+        free(full);
+        return -1;
+    }
+    if (s->defined) {
+        perror_at(p, name, "symbol '%s' is already defined at %s:%d", full, s->file ? s->file : "?",
+                  s->line);
+        free(full);
+        return -1;
+    }
+
+    section_t *sect = image_cur_section(p->im);
+    s->kind = SYM_LABEL;
+    s->sect = sect;
+    s->offset = sect != NULL ? (long)sect->len : 0;
+    s->defined = 1;
+    s->exported = exported;
+    s->file = name->file;
+    s->line = name->line;
+
+    if (name->type != TOK_LOCAL) {
+        free(p->cur_global);
+        p->cur_global = full; /* becomes the scope for following .locals */
+    } else {
+        free(full);
+    }
+    return 0;
 }
 
-static int parser_jump_process(parser_t *p)
+/* ---------------------------------------------------------- definitions */
+
+/* NAME EQU expr | NAME = expr | NAME SET expr | REDEF NAME = expr */
+static int parse_symbol_def(parser_t *p, const tok_t *name, tok_type_t how, int allow_redef)
 {
-    int ret = PARSER_OK;
-    while (!list_empty(p->jump_list)) {
-        unsigned int jump_addr;
-        jump_t *jump = list_remove(p->jump_list, list_get_first(p->jump_list));
-        int rv = parser_search_label(p, jump->label, &jump_addr);
-        if (rv == PARSER_OK) {
-            if (jump->type == JUMP_JP) {
-                op_enc_jp_addr(jump->addr, jump_addr);
-            } else {
-                op_enc_jr_addr(jump->addr, jump_addr);
+    expr_t *e = expr_parse(&p->ps, p->lx, p->cur_global);
+    if (e == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+
+    expr_eval_t ev;
+    expr_eval_init(&ev, p->st);
+    long v = 0;
+    expr_status_t st = expr_eval(e, &ev, &v);
+    expr_destroy(e);
+    if (st != EXPR_OK) {
+        if (st == EXPR_UNDEFINED) {
+            perror_at(p, name, "undefined symbol '%s' in constant definition", ev.undef_name);
+        } else {
+            perror_at(p, name, "%s", expr_strerror(st));
+        }
+        return -1;
+    }
+
+    char *full = qualify(p, name);
+    if (full == NULL) {
+        return -1;
+    }
+    sym_t *s = symtab_intern(p->st, full, (int)strlen(full));
+    free(full);
+    if (s == NULL) {
+        return -1;
+    }
+    if (s->defined && !s->redefinable && !allow_redef) {
+        perror_at(p, name, "symbol '%.*s' is already defined", name->len, name->sval);
+        return -1;
+    }
+    s->kind = SYM_CONST;
+    s->value = v;
+    s->defined = 1;
+    s->redefinable = (how != TOK_KW_EQU);
+    s->file = name->file;
+    s->line = name->line;
+    return 0;
+}
+
+/* ----------------------------------------------------------- data bytes */
+
+/* One item of a db/dw/dl list. `width` is 1, 2 or 4. */
+static int parse_data_item(parser_t *p, int width)
+{
+    tok_t *t = ps_peek(&p->ps);
+    srcpos_t at = pos_of(t);
+
+    /* Strings are only meaningful byte-wise. */
+    if (t->type == TOK_STRING && width == 1) {
+        tok_t *s = ps_next(&p->ps);
+        char buf[1024];
+        size_t n = tok_string_decode(s, buf, sizeof(buf));
+        tok_destroy(s);
+        return image_emit_bytes(p->im, (const uint8_t *)buf, n);
+    }
+
+    long pc = image_pc(p->im);
+    expr_t *e = expr_parse(&p->ps, p->lx, p->cur_global);
+    if (e == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    if (width == 1) {
+        return image_emit_patch(p->im, PATCH_U8, e, pc, at.file, at.line, at.col);
+    }
+    return image_emit_patch(p->im, PATCH_U16, e, pc, at.file, at.line, at.col);
+}
+
+static int parse_data(parser_t *p, int width)
+{
+    do {
+        if (parse_data_item(p, width) != 0) {
+            return -1;
+        }
+    } while (ps_accept(&p->ps, ','));
+    return 0;
+}
+
+/* ds count[, fill] */
+static int parse_ds(parser_t *p)
+{
+    srcpos_t at = pos_of(ps_peek(&p->ps));
+    expr_t *e = expr_parse(&p->ps, p->lx, p->cur_global);
+    if (e == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    expr_eval_t ev;
+    expr_eval_init(&ev, p->st);
+    ev.pc = image_pc(p->im);
+    ev.pc_valid = 1;
+    long count = 0;
+    expr_status_t st = expr_eval(e, &ev, &count);
+    expr_destroy(e);
+    if (st != EXPR_OK) {
+        perror_pos(p, at, "ds count must be known here: %s",
+                   st == EXPR_UNDEFINED ? "undefined symbol" : expr_strerror(st));
+        return -1;
+    }
+    if (count < 0) {
+        perror_pos(p, at, "ds count %ld is negative", count);
+        return -1;
+    }
+
+    long fill = 0;
+    if (ps_accept(&p->ps, ',')) {
+        srcpos_t fat = pos_of(ps_peek(&p->ps));
+        expr_t *fe = expr_parse(&p->ps, p->lx, p->cur_global);
+        if (fe == NULL) {
+            p->nerrors++;
+            return -1;
+        }
+        expr_eval_init(&ev, p->st);
+        st = expr_eval(fe, &ev, &fill);
+        expr_destroy(fe);
+        if (st != EXPR_OK) {
+            perror_pos(p, fat, "ds fill value must be known here");
+            return -1;
+        }
+    }
+    return image_reserve(p->im, (size_t)count, (uint8_t)fill);
+}
+
+/* -------------------------------------------------------------- operands */
+
+static int is_reg_token(tok_type_t t)
+{
+    switch ((int)t) {
+        case TOK_A:
+        case TOK_B:
+        case TOK_C:
+        case TOK_D:
+        case TOK_E:
+        case TOK_H:
+        case TOK_L:
+        case TOK_AF:
+        case TOK_BC:
+        case TOK_DE:
+        case TOK_HL:
+        case TOK_SP:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* Inside brackets: a register form such as [hl+], or an address expression. */
+static int parse_mem_operand(parser_t *p, operand_t *o)
+{
+    tok_t *t = ps_peek(&p->ps);
+    tok_type_t tt = t->type;
+
+    if (tt == TOK_BC || tt == TOK_DE || tt == TOK_HL || tt == TOK_HLI || tt == TOK_HLD ||
+        tt == TOK_C) {
+        tok_t *nx = ps_peek2(&p->ps);
+        int plus_minus = (tt == TOK_HL) && (nx->type == '+' || nx->type == '-');
+        if (nx->type == ']' || plus_minus) {
+            tok_destroy(ps_next(&p->ps));
+            if (plus_minus) {
+                tok_t *sign = ps_next(&p->ps);
+                tt = (sign->type == '+') ? TOK_HLI : TOK_HLD;
+                tok_destroy(sign);
             }
-        } else if (ret == PARSER_OK) {
-            ret = rv;
+            o->kind = A_MEM_REG;
+            o->tok = tt;
+            return ps_expect(&p->ps, ']') ? 0 : -1;
         }
-        free(jump->label);
-        free(jump);
+    }
+
+    o->kind = A_MEM_EXPR;
+    o->expr = expr_parse(&p->ps, p->lx, p->cur_global);
+    if (o->expr == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    return ps_expect(&p->ps, ']') ? 0 : -1;
+}
+
+static int parse_operand(parser_t *p, operand_t *o)
+{
+    tok_t *t = ps_peek(&p->ps);
+
+    memset(o, 0, sizeof(*o));
+    o->file = t->file;
+    o->line = t->line;
+    o->col = t->col;
+
+    if (t->type == '[') {
+        tok_destroy(ps_next(&p->ps));
+        return parse_mem_operand(p, o);
+    }
+
+    if (t->type == TOK_SP) {
+        /* `sp + n` is the ld hl,sp+e8 form; bare `sp` is the register. */
+        tok_t *nx = ps_peek2(&p->ps);
+        if (nx->type == '+' || nx->type == '-') {
+            int negate = (nx->type == '-');
+            tok_destroy(ps_next(&p->ps)); /* sp */
+            tok_destroy(ps_next(&p->ps)); /* + or - */
+            o->kind = A_SP_EXPR;
+            o->expr = expr_parse(&p->ps, p->lx, p->cur_global);
+            if (o->expr == NULL) {
+                p->nerrors++;
+                return -1;
+            }
+            if (negate) {
+                expr_t *neg = calloc(1, sizeof(*neg));
+                if (neg == NULL) {
+                    return -1;
+                }
+                neg->kind = EX_UNARY;
+                neg->op = '-';
+                neg->lhs = o->expr;
+                neg->file = o->file;
+                neg->line = o->line;
+                neg->col = o->col;
+                o->expr = neg;
+            }
+            return 0;
+        }
+    }
+
+    if (is_reg_token(t->type)) {
+        o->kind = A_REG;
+        o->tok = t->type;
+        tok_destroy(ps_next(&p->ps));
+        return 0;
+    }
+
+    if (t->type == TOK_NZ || t->type == TOK_Z || t->type == TOK_NC) {
+        o->kind = A_COND;
+        o->tok = t->type;
+        tok_destroy(ps_next(&p->ps));
+        return 0;
+    }
+
+    o->kind = A_EXPR;
+    o->expr = expr_parse(&p->ps, p->lx, p->cur_global);
+    if (o->expr == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    return 0;
+}
+
+static int parse_instruction(parser_t *p, tok_t *mnem)
+{
+    operand_t ops[2];
+    int nops = 0;
+    int ret = 0;
+
+    memset(ops, 0, sizeof(ops));
+
+    tok_t *t = ps_peek(&p->ps);
+    if (t->type != TOK_EOL && t->type != TOK_EOF) {
+        do {
+            if (nops == 2) {
+                perror_at(p, ps_peek(&p->ps), "too many operands");
+                ret = -1;
+                goto done;
+            }
+            if (parse_operand(p, &ops[nops]) != 0) {
+                ret = -1;
+                goto done;
+            }
+            nops++;
+        } while (ps_accept(&p->ps, ','));
+    }
+
+    if (optab_encode(p->im, p->lx, mnem, ops, nops) != 0) {
+        p->nerrors++;
+        return -1;
+    }
+    return 0;
+
+done:
+    for (int i = 0; i < nops; ++i) {
+        expr_destroy(ops[i].expr);
     }
     return ret;
 }
 
-static token_t *parser_next_token(parser_t *p)
+/* ------------------------------------------------------------ directives */
+
+static int parse_include(parser_t *p)
 {
-    if (p->saved_tok) {
-        token_t *t = p->saved_tok;
-        p->saved_tok = NULL;
-        return t;
+    tok_t *name = ps_expect_tok(&p->ps, TOK_STRING);
+    if (name == NULL) {
+        p->nerrors++;
+        return -1;
     }
-    return lex_next_token(&p->l);
+    char path[512];
+    size_t n = tok_string_decode(name, path, sizeof(path) - 1);
+    path[n] = '\0';
+
+    free(p->pending_include);
+    p->pending_include = strdup(path);
+    p->pending_include_from = name->file;
+    tok_destroy(name);
+    return p->pending_include != NULL ? 0 : -1;
 }
 
-static token_t *parser_lookahead_token(parser_t *p)
+/* Push a deferred INCLUDE, once the including statement has been consumed. */
+static void flush_pending_include(parser_t *p)
 {
-    if (p->saved_tok == NULL)
-        p->saved_tok = lex_next_token(&p->l);
-    return p->saved_tok;
-}
-
-static void parser_lookahead_clear(parser_t *p)
-{
-    token_destroy(p->saved_tok);
-    p->saved_tok = NULL;
-}
-
-static token_type_t parser_next_token_type(parser_t *p)
-{
-    token_type_t type;
-    token_t *tok = parser_next_token(p);
-    if (tok) {
-        type = tok->type;
-    } else {
-        type = TOKEN_END;
+    if (p->pending_include == NULL) {
+        return;
     }
-    token_destroy(tok);
-    return type;
-}
+    char *path = p->pending_include;
+    p->pending_include = NULL;
 
-static int parse_reg_8(token_type_t tok_type, reg_t *reg)
-{
-    switch (tok_type) {
-        case TOKEN_KW_A:
-            *reg = REG_A;
-            return PARSER_OK;
-        case TOKEN_KW_F:
-            *reg = REG_F;
-            return PARSER_OK;
-        case TOKEN_KW_B:
-            *reg = REG_B;
-            return PARSER_OK;
-        case TOKEN_KW_C:
-            *reg = REG_C;
-            return PARSER_OK;
-        case TOKEN_KW_D:
-            *reg = REG_D;
-            return PARSER_OK;
-        case TOKEN_KW_E:
-            *reg = REG_E;
-            return PARSER_OK;
-        case TOKEN_KW_H:
-            *reg = REG_H;
-            return PARSER_OK;
-        case TOKEN_KW_L:
-            *reg = REG_L;
-            return PARSER_OK;
-        default:
-            return PARSER_ERR_SYNTAX;
+    if (lexer_push_file(p->lx, path, p->pending_include_from) != 0) {
+        tok_t t;
+        memset(&t, 0, sizeof(t));
+        t.type = TOK_STRING;
+        t.sval = "";
+        t.file = p->pending_include_from;
+        lexer_error_at(p->lx, &t, "cannot open included file '%s'", path);
+        p->nerrors++;
     }
+    free(path);
 }
 
-static int parse_number(parser_t *p, long int *number)
+/* EXPORT/GLOBAL name[, name...] -- accepted; meaningful once there is a linker */
+static int parse_export(parser_t *p)
 {
-    int ret = PARSER_ERR_SYNTAX;
-    token_t *tok = parser_next_token(p);
-    if (tok->type == TOKEN_CONSTANT) {
-        int base = 10;
-        if (tok->s[0] == '$') {
-            base = 16;
-            tok->s[0] = ' ';
+    do {
+        tok_t *t = ps_next(&p->ps);
+        if (t->type != TOK_IDENT && t->type != TOK_LOCAL) {
+            perror_at(p, t, "expected a symbol name");
+            tok_destroy(t);
+            return -1;
         }
-        *number = strtol(tok->s, NULL, base);
-        ret = PARSER_OK;
-    } else if (tok->type == TOKEN_CHAR && strlen(tok->s) == 1) {
-        *number = tok->s[0];
-        ret = PARSER_OK;
-    }
-    token_destroy(tok);
-    return ret;
-}
-
-static int parse_number_u8(parser_t *p, long int *number)
-{
-    CHK(parse_number(p, number));
-    if (*number & 0xffffff00)
-        return PARSER_ERR_NUMBER;
-    return PARSER_OK;
-}
-
-static int parse_number_s8(parser_t *p, long int *number)
-{
-    CHK(parse_number(p, number));
-    if (*number > 127 || *number < -128)
-        return PARSER_ERR_NUMBER_S8;
-    return PARSER_OK;
-}
-
-static int parse_number_u16(parser_t *p, long int *number)
-{
-    CHK(parse_number(p, number));
-    if (*number & 0xffff0000)
-        return PARSER_ERR_NUMBER;
-    return PARSER_OK;
-}
-
-static int parse_regs_8_hlp(parser_t *p, reg_t *reg)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (parse_reg_8(tok_type, reg) == PARSER_OK) {
-        return PARSER_OK;
-    } else if (tok_type == '(') {
-        tok_type = parser_next_token_type(p);
-        if (tok_type != TOKEN_KW_HL)
-            return PARSER_ERR_SYNTAX;
-        *reg = REG_HL;
-        tok_type = parser_next_token_type(p);
-        if (tok_type == ')')
-            return PARSER_OK;
-    }
-    return PARSER_ERR_SYNTAX;
-}
-
-static int parse_reg_or_n(parser_t *p, void (*freg)(reg_t), void (*fn)(uint8_t))
-{
-    reg_t reg;
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_CONSTANT || tok->type == TOKEN_CHAR) {
-        long int n;
-        CHK(parse_number_u8(p, &n));
-        fn(n);
-    } else if (parse_regs_8_hlp(p, &reg) == PARSER_OK) {
-        freg(reg);
-    } else {
-        return PARSER_ERR_SYNTAX;
-    }
-    return PARSER_OK;
-}
-
-static int parse_addr_or_label(parser_t *p, jump_type_t jt, long int *addr)
-{
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_IDENT) {
-        tok = parser_next_token(p);
-        parser_jump_insert(p, tok->s, op_enc_get_pc(), jt);
-        tok->s = NULL;
-        token_destroy(tok);
-        *addr = 0;
-    } else {
-        if (jt == JUMP_JP)
-            CHK(parse_number_u16(p, addr));
-        else
-            CHK(parse_number_s8(p, addr));
-    }
-    return PARSER_OK;
-}
-
-static int parse_shifts(parser_t *p, void (*f)(reg_t))
-{
-    reg_t reg;
-    CHK(parse_regs_8_hlp(p, &reg));
-    f(reg);
-    return PARSER_OK;
-}
-
-static int parse_adc(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != TOKEN_KW_A) {
-        return PARSER_ERR_SYNTAX;
-    }
-    tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    return parse_reg_or_n(p, op_enc_adc, op_enc_adc_n);
-}
-
-static int parse_add(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type == TOKEN_KW_A) {
-        tok_type = parser_next_token_type(p);
-        if (tok_type != ',') {
-            return PARSER_ERR_SYNTAX;
+        char *full = qualify(p, t);
+        tok_destroy(t);
+        if (full == NULL) {
+            return -1;
         }
-        return parse_reg_or_n(p, op_enc_add_a_reg, op_enc_add_a_n);
-    } else if (tok_type == TOKEN_KW_HL) {
-        tok_type = parser_next_token_type(p);
-        if (tok_type != ',') {
-            return PARSER_ERR_SYNTAX;
+        sym_t *s = symtab_intern(p->st, full, (int)strlen(full));
+        free(full);
+        if (s != NULL) {
+            s->exported = 1;
         }
-        tok_type = parser_next_token_type(p);
-        switch (tok_type) {
-            case TOKEN_KW_BC:
-                op_enc_add_hl_bc();
-                break;
-            case TOKEN_KW_DE:
-                op_enc_add_hl_de();
-                break;
-            case TOKEN_KW_HL:
-                op_enc_add_hl_hl();
-                break;
-            case TOKEN_KW_SP:
-                op_enc_add_hl_sp();
-                break;
-            default:
-                return PARSER_ERR_SYNTAX;
-        }
-    } else if (tok_type == TOKEN_KW_SP) {
-        long int n;
-        tok_type = parser_next_token_type(p);
-        if (tok_type != ',') {
-            return PARSER_ERR_SYNTAX;
-        }
-        CHK(parse_number_u8(p, &n));
-        op_enc_add_sp_n(n);
-    } else {
-        return PARSER_ERR_SYNTAX;
-    }
-    return PARSER_OK;
+    } while (ps_accept(&p->ps, ','));
+    return 0;
 }
 
-static int parse_number_and_reg(parser_t *p, void (*f)(unsigned int, reg_t))
+static int parse_directive(parser_t *p, tok_t *kw)
 {
-    long int n;
-    reg_t reg;
-    CHK(parse_number_u8(p, &n));
-    if (n > 7) {
-        return PARSER_ERR_NUMBER;
-    }
-    if (parser_next_token_type(p) != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    CHK(parse_regs_8_hlp(p, &reg));
-    f(n, reg);
-    return PARSER_OK;
-}
-
-static int parse_call(parser_t *p)
-{
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_CONSTANT) {
-        long int n;
-        CHK(parse_number_u16(p, &n));
-        op_enc_call_nn(n);
-    } else {
-        long int n;
-        token_type_t tok_type_cond = parser_next_token_type(p);
-        token_type_t tok_type = parser_next_token_type(p);
-        if (tok_type != ',') {
-            return PARSER_ERR_SYNTAX;
-        }
-        CHK(parse_number_u16(p, &n));
-        switch (tok_type_cond) {
-            case TOKEN_KW_C:
-                op_enc_call_c_nn(n);
-                break;
-            case TOKEN_KW_NC:
-                op_enc_call_nc_nn(n);
-                break;
-            case TOKEN_KW_NZ:
-                op_enc_call_nz_nn(n);
-                break;
-            case TOKEN_KW_Z:
-                op_enc_call_z_nn(n);
-                break;
-            default:
-                return PARSER_ERR_SYNTAX;
-        }
-    }
-    return PARSER_OK;
-}
-
-static int parse_cp(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != TOKEN_KW_A) {
-        return PARSER_ERR_SYNTAX;
-    }
-    tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    return parse_reg_or_n(p, op_enc_cp, op_enc_cp_n);
-}
-
-static int parse_db_content(parser_t *p)
-{
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_CONSTANT) {
-        long int byte;
-        CHK(parse_number_u8(p, &byte));
-        op_enc_db(byte);
-    } else if (tok->type == TOKEN_STRING_LITERAL) {
-        op_enc_db_ascii(tok->s);
-        parser_lookahead_clear(p);
-    } else {
-        parser_lookahead_clear(p);
-        return PARSER_ERR_SYNTAX;
-    }
-    return PARSER_OK;
-}
-
-static int parse_db(parser_t *p)
-{
-    CHK(parse_db_content(p));
-
-    while (parser_lookahead_token(p)->type == ',') {
-        parser_lookahead_clear(p);
-        CHK(parse_db_content(p));
-    }
-
-    return PARSER_OK;
-}
-
-static int parse_dec(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    switch ((int)tok_type) {
-        case '(':
-            tok_type = parser_next_token_type(p);
-            if (tok_type != TOKEN_KW_HL) {
-                return PARSER_ERR_SYNTAX;
+    switch ((int)kw->type) {
+        case TOK_KW_DB:
+            return parse_data(p, 1);
+        case TOK_KW_DW:
+            return parse_data(p, 2);
+        case TOK_KW_DL:
+            return parse_data(p, 4);
+        case TOK_KW_DS:
+            return parse_ds(p);
+        case TOK_KW_INCLUDE:
+            return parse_include(p);
+        case TOK_KW_EXPORT:
+        case TOK_KW_GLOBAL:
+            return parse_export(p);
+        case TOK_KW_DEF:
+        case TOK_KW_REDEF: {
+            int allow_redef = (kw->type == TOK_KW_REDEF);
+            tok_t *name = ps_next(&p->ps);
+            if (name->type != TOK_IDENT && name->type != TOK_LOCAL) {
+                perror_at(p, name, "expected a symbol name after %s",
+                          allow_redef ? "REDEF" : "DEF");
+                tok_destroy(name);
+                return -1;
             }
-            tok_type = parser_next_token_type(p);
-            if (tok_type != ')') {
-                return PARSER_ERR_SYNTAX;
+            tok_t *how = ps_next(&p->ps);
+            if (how->type != TOK_KW_EQU && how->type != '=' && how->type != TOK_SET) {
+                perror_at(p, how, "expected EQU or '=' after the symbol name");
+                tok_destroy(name);
+                tok_destroy(how);
+                return -1;
             }
-            op_enc_dec_hlp();
-            break;
-        case TOKEN_KW_A:
-            op_enc_dec_a();
-            break;
-        case TOKEN_KW_B:
-            op_enc_dec_b();
-            break;
-        case TOKEN_KW_BC:
-            op_enc_dec_bc();
-            break;
-        case TOKEN_KW_C:
-            op_enc_dec_c();
-            break;
-        case TOKEN_KW_D:
-            op_enc_dec_d();
-            break;
-        case TOKEN_KW_DE:
-            op_enc_dec_de();
-            break;
-        case TOKEN_KW_E:
-            op_enc_dec_e();
-            break;
-        case TOKEN_KW_H:
-            op_enc_dec_h();
-            break;
-        case TOKEN_KW_HL:
-            op_enc_dec_hl();
-            break;
-        case TOKEN_KW_L:
-            op_enc_dec_l();
-            break;
-        case TOKEN_KW_SP:
-            op_enc_dec_sp();
-            break;
+            tok_type_t how_type = how->type;
+            tok_destroy(how);
+            int r = parse_symbol_def(p, name, how_type, allow_redef);
+            tok_destroy(name);
+            return r;
+        }
         default:
-            return PARSER_ERR_SYNTAX;
+            break;
     }
-    return PARSER_OK;
+    perror_at(p, kw, "directive is not supported yet");
+    return -1;
 }
 
-static int parse_inc(parser_t *p)
+static int is_directive(tok_type_t t)
 {
-    token_type_t tok_type = parser_next_token_type(p);
-    switch ((int)tok_type) {
-        case '(':
-            tok_type = parser_next_token_type(p);
-            if (tok_type != TOKEN_KW_HL) {
-                return PARSER_ERR_SYNTAX;
-            }
-            tok_type = parser_next_token_type(p);
-            if (tok_type != ')') {
-                return PARSER_ERR_SYNTAX;
-            }
-            op_enc_inc_hlp();
-            break;
-        case TOKEN_KW_A:
-            op_enc_inc_a();
-            break;
-        case TOKEN_KW_B:
-            op_enc_inc_b();
-            break;
-        case TOKEN_KW_BC:
-            op_enc_inc_bc();
-            break;
-        case TOKEN_KW_C:
-            op_enc_inc_c();
-            break;
-        case TOKEN_KW_D:
-            op_enc_inc_d();
-            break;
-        case TOKEN_KW_DE:
-            op_enc_inc_de();
-            break;
-        case TOKEN_KW_E:
-            op_enc_inc_e();
-            break;
-        case TOKEN_KW_H:
-            op_enc_inc_h();
-            break;
-        case TOKEN_KW_HL:
-            op_enc_inc_hl();
-            break;
-        case TOKEN_KW_L:
-            op_enc_inc_l();
-            break;
-        case TOKEN_KW_SP:
-            op_enc_inc_sp();
-            break;
+    switch ((int)t) {
+        case TOK_KW_DB:
+        case TOK_KW_DW:
+        case TOK_KW_DL:
+        case TOK_KW_DS:
+        case TOK_KW_INCLUDE:
+        case TOK_KW_EXPORT:
+        case TOK_KW_GLOBAL:
+        case TOK_KW_DEF:
+        case TOK_KW_REDEF:
+            return 1;
         default:
-            return PARSER_ERR_SYNTAX;
+            return 0;
     }
-    return PARSER_OK;
 }
 
-static int parse_jp(parser_t *p)
+/* ------------------------------------------------------------- statements */
+
+static int parse_statement(parser_t *p)
 {
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_CONSTANT || tok->type == TOKEN_IDENT) {
-        long int n;
-        CHK(parse_addr_or_label(p, JUMP_JP, &n));
-        op_enc_jp_nn(n);
-    } else {
-        token_type_t tok_type = parser_next_token_type(p);
-        if (tok_type == '(') {
-            tok_type = parser_next_token_type(p);
-            if (tok_type != TOKEN_KW_HL) {
-                return PARSER_ERR_SYNTAX;
+    tok_t *t = ps_peek(&p->ps);
+
+    /* A label definition may be followed by more of the statement. */
+    if (t->type == TOK_IDENT || t->type == TOK_LOCAL) {
+        tok_t *nx = ps_peek2(&p->ps);
+
+        if (nx->type == ':') {
+            tok_t *name = ps_next(&p->ps);
+            tok_destroy(ps_next(&p->ps));          /* ':' */
+            int exported = ps_accept(&p->ps, ':'); /* '::' exports */
+            int r = define_label(p, name, exported);
+            tok_destroy(name);
+            if (r != 0) {
+                return -1;
             }
-            tok_type = parser_next_token_type(p);
-            if (tok_type != ')') {
-                return PARSER_ERR_SYNTAX;
-            }
-            op_enc_jp_hl();
-        } else {
-            long int n;
-            token_type_t tok_type_cond = tok_type;
-            tok_type = parser_next_token_type(p);
-            if (tok_type != ',') {
-                return PARSER_ERR_SYNTAX;
-            }
-            CHK(parse_addr_or_label(p, JUMP_JP, &n));
-            switch (tok_type_cond) {
-                case TOKEN_KW_C:
-                    op_enc_jp_c_nn(n);
-                    break;
-                case TOKEN_KW_NC:
-                    op_enc_jp_nc_nn(n);
-                    break;
-                case TOKEN_KW_NZ:
-                    op_enc_jp_nz_nn(n);
-                    break;
-                case TOKEN_KW_Z:
-                    op_enc_jp_z_nn(n);
-                    break;
-                default:
-                    return PARSER_ERR_SYNTAX;
-            }
+            t = ps_peek(&p->ps);
+        } else if (nx->type == TOK_KW_EQU || nx->type == '=' || nx->type == TOK_SET) {
+            tok_t *name = ps_next(&p->ps);
+            tok_t *how = ps_next(&p->ps);
+            tok_type_t how_type = how->type;
+            tok_destroy(how);
+            int r = parse_symbol_def(p, name, how_type, 0);
+            tok_destroy(name);
+            return r;
+        } else if (t->type == TOK_LOCAL && (nx->type == TOK_EOL || nx->type == TOK_EOF)) {
+            /* A local label on a line of its own needs no colon. */
+            tok_t *name = ps_next(&p->ps);
+            int r = define_label(p, name, 0);
+            tok_destroy(name);
+            return r;
         }
     }
-    return PARSER_OK;
+
+    if (t->type == TOK_EOL || t->type == TOK_EOF) {
+        return 0;
+    }
+
+    if (is_directive(t->type)) {
+        tok_t *kw = ps_next(&p->ps);
+        int r = parse_directive(p, kw);
+        tok_destroy(kw);
+        return r;
+    }
+
+    if (optab_is_mnemonic(t->type)) {
+        tok_t *mnem = ps_next(&p->ps);
+        int r = parse_instruction(p, mnem);
+        tok_destroy(mnem);
+        return r;
+    }
+
+    {
+        char got[64];
+        tok_type_str(t->type, got, sizeof(got));
+        perror_at(p, t, "expected an instruction, directive or label, found %s", got);
+    }
+    return -1;
 }
 
-static int parse_jr(parser_t *p)
+int parser_run(parser_t *p)
 {
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_CONSTANT || tok->type == TOKEN_IDENT) {
-        long int n;
-        CHK(parse_addr_or_label(p, JUMP_JR, &n));
-        op_enc_jr_n(n);
-    } else {
-        long int n;
-        token_type_t tok_type_cond = parser_next_token_type(p);
-        token_type_t tok_type = parser_next_token_type(p);
-        if (tok_type != ',') {
-            return PARSER_ERR_SYNTAX;
+    for (;;) {
+        tok_t *t = ps_peek(&p->ps);
+        if (t->type == TOK_EOF) {
+            break;
         }
-        CHK(parse_addr_or_label(p, JUMP_JR, &n));
-        switch (tok_type_cond) {
-            case TOKEN_KW_C:
-                op_enc_jr_c_n(n);
+        if (t->type == TOK_EOL) {
+            tok_destroy(ps_next(&p->ps));
+            continue;
+        }
+
+        if (parse_statement(p) != 0) {
+            if (p->nerrors >= PARSER_MAX_ERRORS) {
+                fprintf(stderr, "too many errors, stopping\n");
                 break;
-            case TOKEN_KW_NC:
-                op_enc_jr_nc_n(n);
-                break;
-            case TOKEN_KW_NZ:
-                op_enc_jr_nz_n(n);
-                break;
-            case TOKEN_KW_Z:
-                op_enc_jr_z_n(n);
-                break;
-            default:
-                return PARSER_ERR_SYNTAX;
-        }
-    }
-    return PARSER_OK;
-}
-
-static int parse_ld_a(parser_t *p)
-{
-    reg_t reg;
-    long int n;
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == '(') {
-        parser_lookahead_clear(p);
-        tok = parser_lookahead_token(p);
-        if (tok->type == TOKEN_KW_BC) {
-            parser_lookahead_clear(p);
-            op_enc_ld_a_bcp();
-        } else if (tok->type == TOKEN_KW_DE) {
-            parser_lookahead_clear(p);
-            op_enc_ld_a_dep();
-        } else if (tok->type == TOKEN_KW_HL) {
-            parser_lookahead_clear(p);
-            op_enc_ld_a_reg(REG_HL);
-        } else {
-            CHK(parse_number_u16(p, &n));
-            tok = parser_lookahead_token(p);
-            if (tok->type == '+') {
-                parser_lookahead_clear(p);
-                if (n != 0xff00) {
-                    return PARSER_ERR_NUMBER_FF00;
-                }
-                tok = parser_lookahead_token(p);
-                if (tok->type == TOKEN_KW_C) {
-                    parser_lookahead_clear(p);
-                    op_enc_ld_a_cp();
-                } else {
-                    CHK(parse_number_u8(p, &n));
-                    op_enc_ldh_a_n(n);
-                }
-            } else {
-                op_enc_ld_a_nnp(n);
             }
+            ps_skip_to_eol(&p->ps);
+            flush_pending_include(p);
+            continue;
         }
-        if (parser_next_token_type(p) != ')') {
-            return PARSER_ERR_SYNTAX;
+
+        /* A statement must end at the end of its line. */
+        t = ps_peek(&p->ps);
+        if (t->type == TOK_EOL) {
+            tok_destroy(ps_next(&p->ps));
+        } else if (t->type != TOK_EOF) {
+            char got[64];
+            tok_type_str(t->type, got, sizeof(got));
+            perror_at(p, t, "unexpected %s after the end of the statement", got);
+            ps_skip_to_eol(&p->ps);
         }
-    } else if (parse_reg_8(tok->type, &reg) == PARSER_OK) {
-        parser_lookahead_clear(p);
-        op_enc_ld_a_reg(reg);
-    } else {
-        CHK(parse_number_u8(p, &n));
-        op_enc_ld_a_n(n);
-    }
-    return PARSER_OK;
-}
 
-static int parse_ld_reg8(parser_t *p, void (*freg)(reg_t), void (*fn)(uint8_t))
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
+        /* Only now is it safe to switch to a different source. */
+        flush_pending_include(p);
     }
-    return parse_reg_or_n(p, freg, fn);
-}
-
-static int parse_ld_reg16(parser_t *p, void (*f)(uint16_t))
-{
-    long int n;
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    CHK(parse_number_u16(p, &n));
-    f(n);
-    return PARSER_OK;
-}
-
-static int parse_ld_hl(parser_t *p)
-{
-    long int n;
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_KW_SP) {
-        parser_lookahead_clear(p);
-        tok = parser_lookahead_token(p);
-        if (tok->type != '+') {
-            return PARSER_ERR_SYNTAX;
-        }
-        parser_lookahead_clear(p);
-        CHK(parse_number_s8(p, &n));
-        op_enc_ldhl_sp_n(n);
-    } else {
-        CHK(parse_number_u16(p, &n));
-        op_enc_ld_hl_nn(n);
-    }
-    return PARSER_OK;
-}
-
-static int parse_ld_sp(parser_t *p)
-{
-    long int n;
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_KW_HL) {
-        parser_lookahead_clear(p);
-        op_enc_ld_sp_hl();
-    } else {
-        CHK(parse_number_u16(p, &n));
-        op_enc_ld_sp_nn(n);
-    }
-    return PARSER_OK;
-}
-
-static int parse_ld_store_bc(parser_t *p)
-{
-    parser_lookahead_clear(p);
-    if (parser_next_token_type(p) != ')') {
-        return PARSER_ERR_SYNTAX;
-    }
-    if (parser_next_token_type(p) != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    if (parser_next_token_type(p) != TOKEN_KW_A) {
-        return PARSER_ERR_SYNTAX;
-    }
-    op_enc_ld_bcp_a();
-    return PARSER_OK;
-}
-
-static int parse_ld_store_de(parser_t *p)
-{
-    parser_lookahead_clear(p);
-    if (parser_next_token_type(p) != ')') {
-        return PARSER_ERR_SYNTAX;
-    }
-    if (parser_next_token_type(p) != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    if (parser_next_token_type(p) != TOKEN_KW_A) {
-        return PARSER_ERR_SYNTAX;
-    }
-    op_enc_ld_dep_a();
-    return PARSER_OK;
-}
-
-static int parse_ld_store_hl(parser_t *p)
-{
-    reg_t reg;
-    parser_lookahead_clear(p);
-    if (parser_next_token_type(p) != ')') {
-        return PARSER_ERR_SYNTAX;
-    }
-    if (parser_next_token_type(p) != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    token_t *tok = parser_lookahead_token(p);
-    if (parse_reg_8(tok->type, &reg) == PARSER_OK) {
-        parser_lookahead_clear(p);
-        op_enc_ld_hlp_reg(reg);
-    } else {
-        long int n;
-        CHK(parse_number_u8(p, &n));
-        op_enc_ld_hlp_n(n);
-    }
-    return PARSER_OK;
-}
-
-static int parse_ld_store_nn(parser_t *p)
-{
-    long int n;
-    CHK(parse_number_u16(p, &n));
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == '+') {
-        parser_lookahead_clear(p);
-        if (n != 0xff00) {
-            return PARSER_ERR_NUMBER_FF00;
-        }
-        tok = parser_lookahead_token(p);
-        if (tok->type == TOKEN_KW_C) {
-            parser_lookahead_clear(p);
-            op_enc_ld_cp_a();
-        } else {
-            CHK(parse_number_u8(p, &n));
-            op_enc_ldh_n_a(n);
-        }
-        if (parser_next_token_type(p) != ')') {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != ',') {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != TOKEN_KW_A) {
-            return PARSER_ERR_SYNTAX;
-        }
-    } else {
-        if (parser_next_token_type(p) != ')') {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != ',') {
-            return PARSER_ERR_SYNTAX;
-        }
-        token_type_t tok_type = parser_next_token_type(p);
-        if (tok_type == TOKEN_KW_A) {
-            op_enc_ld_nnp_a(n);
-        } else if (tok_type == TOKEN_KW_SP) {
-            op_enc_ld_nnp_sp(n);
-        } else {
-            return PARSER_ERR_SYNTAX;
-        }
-    }
-    return PARSER_OK;
-}
-
-static int parse_ld_store(parser_t *p)
-{
-    token_t *tok = parser_lookahead_token(p);
-    if (tok->type == TOKEN_KW_BC) {
-        return parse_ld_store_bc(p);
-    } else if (tok->type == TOKEN_KW_DE) {
-        return parse_ld_store_de(p);
-    } else if (tok->type == TOKEN_KW_HL) {
-        return parse_ld_store_hl(p);
-    } else {
-        return parse_ld_store_nn(p);
-    }
-}
-
-static int parse_ld(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    switch ((int)tok_type) {
-        case TOKEN_KW_A:
-            return parse_ld_a(p);
-        case TOKEN_KW_B:
-            return parse_ld_reg8(p, op_enc_ld_b_reg, op_enc_ld_b_n);
-        case TOKEN_KW_C:
-            return parse_ld_reg8(p, op_enc_ld_c_reg, op_enc_ld_c_n);
-        case TOKEN_KW_D:
-            return parse_ld_reg8(p, op_enc_ld_d_reg, op_enc_ld_d_n);
-        case TOKEN_KW_E:
-            return parse_ld_reg8(p, op_enc_ld_e_reg, op_enc_ld_e_n);
-        case TOKEN_KW_H:
-            return parse_ld_reg8(p, op_enc_ld_h_reg, op_enc_ld_h_n);
-        case TOKEN_KW_L:
-            return parse_ld_reg8(p, op_enc_ld_l_reg, op_enc_ld_l_n);
-        case TOKEN_KW_BC:
-            return parse_ld_reg16(p, op_enc_ld_bc_nn);
-        case TOKEN_KW_DE:
-            return parse_ld_reg16(p, op_enc_ld_de_nn);
-        case TOKEN_KW_HL:
-            return parse_ld_hl(p);
-        case TOKEN_KW_SP:
-            return parse_ld_sp(p);
-        case '(':
-            return parse_ld_store(p);
-        default:
-            return PARSER_ERR_SYNTAX;
-    }
-}
-
-static int parse_ldi_ldd(parser_t *p, void (*fload)(void), void (*fstore)(void))
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type == TOKEN_KW_A) {
-        if (parser_next_token_type(p) != ',') {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != '(') {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != TOKEN_KW_HL) {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != ')') {
-            return PARSER_ERR_SYNTAX;
-        }
-        fload();
-    } else if (tok_type == '(') {
-        if (parser_next_token_type(p) != TOKEN_KW_HL) {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != ')') {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != ',') {
-            return PARSER_ERR_SYNTAX;
-        }
-        if (parser_next_token_type(p) != TOKEN_KW_A) {
-            return PARSER_ERR_SYNTAX;
-        }
-        fstore();
-    } else {
-        return PARSER_ERR_SYNTAX;
-    }
-    return PARSER_OK;
-}
-
-static int parse_pop(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    switch (tok_type) {
-        case TOKEN_KW_AF:
-            op_enc_pop_af();
-            break;
-        case TOKEN_KW_BC:
-            op_enc_pop_bc();
-            break;
-        case TOKEN_KW_DE:
-            op_enc_pop_de();
-            break;
-        case TOKEN_KW_HL:
-            op_enc_pop_hl();
-            break;
-        default:
-            return PARSER_ERR_SYNTAX;
-    }
-    return PARSER_OK;
-}
-
-static int parse_push(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    switch (tok_type) {
-        case TOKEN_KW_AF:
-            op_enc_push_af();
-            break;
-        case TOKEN_KW_BC:
-            op_enc_push_bc();
-            break;
-        case TOKEN_KW_DE:
-            op_enc_push_de();
-            break;
-        case TOKEN_KW_HL:
-            op_enc_push_hl();
-            break;
-        default:
-            return PARSER_ERR_SYNTAX;
-    }
-    return PARSER_OK;
-}
-
-static int parse_ret(parser_t *p)
-{
-    token_t *tok = parser_lookahead_token(p);
-    switch (tok->type) {
-        case TOKEN_KW_C:
-            op_enc_ret_c();
-            parser_lookahead_clear(p);
-            break;
-        case TOKEN_KW_NC:
-            op_enc_ret_nc();
-            parser_lookahead_clear(p);
-            break;
-        case TOKEN_KW_NZ:
-            op_enc_ret_nz();
-            parser_lookahead_clear(p);
-            break;
-        case TOKEN_KW_Z:
-            op_enc_ret_z();
-            parser_lookahead_clear(p);
-            break;
-        default:
-            op_enc_ret();
-            break;
-    }
-    return PARSER_OK;
-}
-
-static int parse_sbc(parser_t *p)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != TOKEN_KW_A) {
-        return PARSER_ERR_SYNTAX;
-    }
-    tok_type = parser_next_token_type(p);
-    if (tok_type != ',') {
-        return PARSER_ERR_SYNTAX;
-    }
-    return parse_reg_or_n(p, op_enc_sbc, op_enc_sbc_n);
-}
-
-static int parse_rst(parser_t *p)
-{
-    long int n;
-    CHK(parse_number_u8(p, &n));
-    if (n != 0x0 && n != 0x8 && n != 0x10 && n != 0x18 && n != 0x20 && n != 0x28 && n != 0x30 &&
-        n != 0x38) {
-        return PARSER_ERR_SYNTAX;
-    }
-    op_enc_rst(n);
-    return PARSER_OK;
-}
-
-static int parse_cmd(parser_t *p, token_t *tok)
-{
-    token_type_t tok_type = tok->type;
-    token_destroy(tok);
-    switch (tok_type) {
-        case TOKEN_KW_ADC:
-            return parse_adc(p);
-        case TOKEN_KW_ADD:
-            return parse_add(p);
-        case TOKEN_KW_AND:
-            return parse_reg_or_n(p, op_enc_and, op_enc_and_n);
-        case TOKEN_KW_BIT:
-            return parse_number_and_reg(p, op_enc_bit);
-        case TOKEN_KW_CALL:
-            return parse_call(p);
-        case TOKEN_KW_CCF:
-            op_enc_ccf();
-            return PARSER_OK;
-        case TOKEN_KW_CP:
-            return parse_cp(p);
-        case TOKEN_KW_CPL:
-            op_enc_cpl();
-            return PARSER_OK;
-        case TOKEN_KW_DAA:
-            op_enc_daa();
-            return PARSER_OK;
-        case TOKEN_KW_DB:
-            return parse_db(p);
-        case TOKEN_KW_DEC:
-            return parse_dec(p);
-        case TOKEN_KW_DI:
-            op_enc_di();
-            return PARSER_OK;
-        case TOKEN_KW_EI:
-            op_enc_ei();
-            return PARSER_OK;
-        case TOKEN_KW_HALT:
-            op_enc_halt();
-            return PARSER_OK;
-        case TOKEN_KW_INC:
-            return parse_inc(p);
-        case TOKEN_KW_JP:
-            return parse_jp(p);
-        case TOKEN_KW_JR:
-            return parse_jr(p);
-        case TOKEN_KW_LD:
-            return parse_ld(p);
-        case TOKEN_KW_LDD:
-            return parse_ldi_ldd(p, op_enc_ldd_a_hlp, op_enc_ldd_hlp_a);
-        case TOKEN_KW_LDI:
-            return parse_ldi_ldd(p, op_enc_ldi_a_hlp, op_enc_ldi_hlp_a);
-        case TOKEN_KW_NOP:
-            op_enc_nop();
-            return PARSER_OK;
-        case TOKEN_KW_OR:
-            return parse_reg_or_n(p, op_enc_or, op_enc_or_n);
-        case TOKEN_KW_POP:
-            return parse_pop(p);
-        case TOKEN_KW_PUSH:
-            return parse_push(p);
-        case TOKEN_KW_RES:
-            return parse_number_and_reg(p, op_enc_res);
-        case TOKEN_KW_RET:
-            return parse_ret(p);
-        case TOKEN_KW_RETI:
-            op_enc_reti();
-            return PARSER_OK;
-        case TOKEN_KW_RL:
-            return parse_shifts(p, op_enc_rl);
-        case TOKEN_KW_RLC:
-            return parse_shifts(p, op_enc_rlc);
-        case TOKEN_KW_RLA:
-            op_enc_rla();
-            return PARSER_OK;
-        case TOKEN_KW_RLCA:
-            op_enc_rlca();
-            return PARSER_OK;
-        case TOKEN_KW_RR:
-            return parse_shifts(p, op_enc_rr);
-        case TOKEN_KW_RRA:
-            op_enc_rra();
-            return PARSER_OK;
-        case TOKEN_KW_RRC:
-            return parse_shifts(p, op_enc_rrc);
-        case TOKEN_KW_RRCA:
-            op_enc_rrca();
-            return PARSER_OK;
-        case TOKEN_KW_RST:
-            return parse_rst(p);
-        case TOKEN_KW_SBC:
-            return parse_sbc(p);
-        case TOKEN_KW_SCF:
-            op_enc_scf();
-            return PARSER_OK;
-        case TOKEN_KW_SET:
-            return parse_number_and_reg(p, op_enc_set);
-        case TOKEN_KW_SLA:
-            return parse_shifts(p, op_enc_sla);
-        case TOKEN_KW_SRA:
-            return parse_shifts(p, op_enc_sra);
-        case TOKEN_KW_SRL:
-            return parse_shifts(p, op_enc_srl);
-        case TOKEN_KW_STOP:
-            op_enc_stop();
-            return PARSER_OK;
-        case TOKEN_KW_SUB:
-            return parse_reg_or_n(p, op_enc_sub, op_enc_sub_n);
-        case TOKEN_KW_SWAP:
-            return parse_shifts(p, op_enc_swap);
-        case TOKEN_KW_XOR:
-            return parse_reg_or_n(p, op_enc_xor, op_enc_xor_n);
-        case TOKEN_END:
-            return PARSER_OK;
-        default:
-            return PARSER_ERR_CMD;
-    }
-}
-
-static int parse_label(parser_t *p, token_t *tok)
-{
-    token_type_t tok_type = parser_next_token_type(p);
-    if (tok_type != ':') {
-        return PARSER_ERR_SYNTAX;
-    }
-    parser_label_insert(p, tok->s, op_enc_get_pc());
-    tok->s = NULL;
-    return PARSER_OK;
-}
-
-static int parse_next(parser_t *p, token_t *tok)
-{
-    if (tok->type == TOKEN_IDENT) {
-        int ret = parse_label(p, tok);
-        token_destroy(tok);
-        return ret;
-    } else {
-        return parse_cmd(p, tok);
-    }
-}
-
-int parser_exec(parser_t *p)
-{
-    token_t *tok;
-    while ((tok = parser_next_token(p)) != NULL) {
-        int ret;
-        if ((ret = parse_next(p, tok)) != PARSER_OK) {
-            return ret;
-        }
-        lex_checkpoint(&p->l);
-    }
-    return parser_jump_process(p);
-}
-
-static const char *parser_strerror(int error)
-{
-    switch (error) {
-        case PARSER_OK:
-            return "";
-        case PARSER_ERR_CMD:
-            return "invalid command";
-        case PARSER_ERR_SYNTAX:
-            return "invalid syntax";
-        case PARSER_ERR_NUMBER:
-            return "maximum number size exceeded";
-        case PARSER_ERR_NUMBER_S8:
-            return "maximum number size exceeded for signed 8 bit number";
-        case PARSER_ERR_NUMBER_FF00:
-            return "instruction accepts only 0xff00";
-        default:
-            return "unknown error";
-    }
-}
-
-void parser_print_error(parser_t *p, int error)
-{
-    if (error != PARSER_OK && error != PARSER_ERR_INVALID_LABEL) {
-        lex_error(&p->l, parser_strerror(error));
-    }
+    return p->nerrors;
 }
