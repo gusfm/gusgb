@@ -14,6 +14,7 @@ typedef struct {
     int tok_line;     /* position of the token being produced */
     int tok_col;
     const char *tok_file;
+    const char *last_pos; /* end of the most recently exhausted context */
 } lexer_t;
 
 void lexer_init(lexer_t *l, source_set_t *ss);

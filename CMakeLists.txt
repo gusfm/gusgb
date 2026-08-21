@@ -103,11 +103,15 @@ add_library(gbas_new_objs OBJECT
     src/as/ctx.c
     src/as/tok.c
     src/as/lexer.c
+    src/as/pstream.c
+    src/as/symtab.c
+    src/as/expr.c
 )
 
 add_executable(as_test
     $<TARGET_OBJECTS:gbas_new_objs>
     test/as/lex_test.c
+    test/as/expr_test.c
     test/as/main.c
     )
 add_test(as_test as_test)

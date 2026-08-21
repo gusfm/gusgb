@@ -13,6 +13,7 @@ void lexer_init(lexer_t *l, source_set_t *ss)
     l->tok_line = 1;
     l->tok_col = 1;
     l->tok_file = NULL;
+    l->last_pos = NULL;
 }
 
 void lexer_finish(lexer_t *l)
@@ -87,10 +88,15 @@ static tok_t *make_tok(lexer_t *l, tok_type_t type, const char *start, const cha
     return tok_create(type, start, end, l->tok_line, l->tok_col, l->tok_file);
 }
 
-/* A zero-width token (EOF/EOL synthesised at a context boundary). */
+/*
+ * A zero-width token (EOF/EOL synthesised at a context boundary). It is
+ * anchored at the end of the last buffer read so that an error reported
+ * against it can still locate and print the offending source line.
+ */
 static tok_t *make_marker(lexer_t *l, tok_type_t type)
 {
-    return tok_create(type, "", "", l->tok_line, l->tok_col, l->tok_file);
+    const char *at = l->last_pos != NULL ? l->last_pos : "";
+    return tok_create(type, at, at, l->tok_line, l->tok_col, l->tok_file);
 }
 
 /* ------------------------------------------------------------- characters */
@@ -344,6 +350,7 @@ tok_t *lexer_next(lexer_t *l)
              * suppress the synthetic one and keep exactly one EOL per line.
              */
             int ended_on_newline = l->top->p > l->top->start && l->top->p[-1] == '\n';
+            l->last_pos = l->top->p;
             l->tok_line = l->top->line;
             l->tok_col = l->top->col;
             l->tok_file = l->top->file;

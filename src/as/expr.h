@@ -1,0 +1,74 @@
+#ifndef GBAS_EXPR_H
+#define GBAS_EXPR_H
+
+#include "pstream.h"
+#include "symtab.h"
+
+/*
+ * Constant expressions. A reference to a label that has not been seen yet is
+ * perfectly legal, so an expression is kept as a tree and evaluated later,
+ * once every symbol is known and sections have been placed.
+ */
+
+typedef enum {
+    EX_NUM,    /* literal */
+    EX_SYM,    /* symbol reference, possibly still undefined */
+    EX_PC,     /* @ */
+    EX_UNARY,  /* op is '-', '+', '~', '!', HIGH or LOW */
+    EX_BINARY, /* op is the operator's token type */
+    EX_DEF,    /* DEF(sym) */
+    EX_BANK,   /* BANK(sym) */
+} expr_kind_t;
+
+typedef struct expr {
+    expr_kind_t kind;
+    int op;
+    struct expr *lhs;
+    struct expr *rhs;
+    long num;   /* EX_NUM */
+    char *name; /* EX_SYM / EX_DEF / EX_BANK, owned */
+    const char *file;
+    int line;
+    int col;
+} expr_t;
+
+typedef enum {
+    EXPR_OK = 0,
+    EXPR_UNDEFINED, /* a referenced symbol has no value yet */
+    EXPR_DIV_ZERO,
+    EXPR_UNSUPPORTED, /* e.g. @ outside a section */
+} expr_status_t;
+
+typedef struct {
+    symtab_t *st;
+    long pc;      /* value substituted for @ */
+    int pc_valid; /* 0 when @ has no meaning here */
+
+    /*
+     * Resolves a label symbol to an absolute address. NULL means "use
+     * sym->offset directly", which is what the tests and pre-section phases
+     * want; image.c supplies a real one once sections are placed.
+     */
+    long (*label_addr)(const sym_t *s, void *ud);
+    void *ud;
+
+    /* Filled in when evaluation fails. */
+    const char *undef_name;
+    const expr_t *err_at;
+} expr_eval_t;
+
+/* Parse one expression. Returns NULL after reporting a syntax error. */
+expr_t *expr_parse(pstream_t *ps, lexer_t *lx);
+
+void expr_destroy(expr_t *e);
+
+/* Evaluate. On failure, ev->err_at and ev->undef_name describe the problem. */
+expr_status_t expr_eval(const expr_t *e, expr_eval_t *ev, long *out);
+
+/* Set up an evaluation context with sensible defaults. */
+void expr_eval_init(expr_eval_t *ev, symtab_t *st);
+
+/* Human-readable form of a status, for diagnostics. */
+const char *expr_strerror(expr_status_t st);
+
+#endif /* GBAS_EXPR_H */
