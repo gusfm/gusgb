@@ -65,6 +65,7 @@ add_library(gbas_objs OBJECT
     src/as/image.c
     src/as/optab.c
     src/as/parser.c
+    src/as/cart.c
     src/as/main.c
 )
 
@@ -107,6 +108,7 @@ add_executable(as_test
     test/as/expr_test.c
     test/as/insn_test.c
     test/as/directive_test.c
+    test/as/image_test.c
     test/as/main.c
     )
 add_test(as_test as_test)

@@ -4,6 +4,7 @@
 #include "image.h"
 #include "lexer.h"
 #include "pstream.h"
+#include "source.h"
 #include "symtab.h"
 
 #define PARSER_MAX_ERRORS 20
@@ -13,6 +14,7 @@ typedef struct {
     pstream_t ps;
     symtab_t *st;
     image_t *im;
+    source_set_t *ss; /* for INCBIN; borrowed */
     char *cur_global; /* enclosing global label, for .local scoping; owned */
     /*
      * INCLUDE cannot switch contexts mid-statement: the parser still holds
@@ -25,7 +27,7 @@ typedef struct {
     int nerrors;
 } parser_t;
 
-void parser_init(parser_t *p, lexer_t *lx, symtab_t *st, image_t *im);
+void parser_init(parser_t *p, lexer_t *lx, symtab_t *st, image_t *im, source_set_t *ss);
 void parser_finish(parser_t *p);
 
 /*

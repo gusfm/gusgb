@@ -403,7 +403,7 @@ int optab_encode(image_t *im, lexer_t *lx, const tok_t *mnem_tok, operand_t *ops
             return -1;
         }
 
-        long pc = image_pc(im);
+        size_t insn_off = image_offset(im);
         uint8_t opcode = in->base;
         if (in->flags & I_1S0) {
             opcode |= (uint8_t)f1;
@@ -439,7 +439,7 @@ int optab_encode(image_t *im, lexer_t *lx, const tok_t *mnem_tok, operand_t *ops
                 continue;
             }
             operand_t *o = (operand_t *)opnds[k];
-            image_emit_patch(im, (patch_kind_t)kind, o->expr, pc, o->file, o->line, o->col);
+            image_emit_patch(im, (patch_kind_t)kind, o->expr, insn_off, o->file, o->line, o->col);
             o->expr = NULL; /* ownership passed to the patch */
         }
 

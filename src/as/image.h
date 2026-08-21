@@ -60,8 +60,8 @@ typedef struct patch {
     section_t *sect;
     size_t offset; /* byte in sect->data to fill */
     patch_kind_t kind;
-    expr_t *expr; /* owned */
-    long pc;      /* address of the instruction, for PCREL and @ */
+    expr_t *expr;       /* owned */
+    size_t insn_offset; /* start of the instruction within the section */
     const char *file;
     int line;
     int col;
@@ -100,13 +100,39 @@ int image_emit_bytes(image_t *im, const uint8_t *b, size_t n);
 /* Append `n` bytes of `fill`. */
 int image_reserve(image_t *im, size_t n, uint8_t fill);
 
-/* Address of the next byte to be emitted. */
+/* Address of the next byte to be emitted. Only meaningful once the current
+ * section has an address; see image_offset() for the placement-independent
+ * position. */
 long image_pc(image_t *im);
 
-/* Emit a placeholder and record a patch to fill it later. Takes ownership
- * of `e`. Returns 0 on success. */
-int image_emit_patch(image_t *im, patch_kind_t kind, expr_t *e, long pc, const char *file, int line,
-                     int col);
+/* Offset of the next byte within the current section. */
+size_t image_offset(image_t *im);
+
+/*
+ * Emit a placeholder and record a patch to fill it later. `insn_offset` is
+ * where the instruction starts within the current section; the absolute PC a
+ * jr displacement needs is derived from it after placement, because a
+ * floating section has no address while it is being parsed. Takes ownership
+ * of `e`. Returns 0 on success.
+ */
+int image_emit_patch(image_t *im, patch_kind_t kind, expr_t *e, size_t insn_offset,
+                     const char *file, int line, int col);
+
+/*
+ * Assign an address to every section: fixed ones where they ask to be, then
+ * floating ones packed into the gaps. Reports overlaps and out-of-range
+ * addresses. Returns the number of errors.
+ */
+int image_place(image_t *im, lexer_t *lx);
+
+/* Copy every ROM section into `rom`. Call after image_place(). */
+int image_write_rom(image_t *im, uint8_t *rom, size_t romlen, lexer_t *lx);
+
+/* True when a section kind occupies ROM rather than RAM. */
+int sect_kind_is_rom(sect_kind_t k);
+
+/* Human-readable name, for diagnostics. */
+const char *sect_kind_name(sect_kind_t k);
 
 /* Evaluate every patch and write its bytes. Returns the number of errors. */
 int image_resolve(image_t *im, lexer_t *lx);

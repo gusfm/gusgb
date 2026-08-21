@@ -25,4 +25,13 @@ int insn_err(const char *src);
 /* Assemble `src` and compare the whole output against `want`. */
 int asm_bytes_are(const char *src, const uint8_t *want, size_t nwant);
 
+/*
+ * Assemble `src` into a full ROM image, placing every section. Returns the
+ * number of errors. `rom` must be at least 0x8000 bytes.
+ */
+int asm_rom(const char *src, int quiet, uint8_t *rom, size_t romlen);
+
+/* Assemble `src` and report the address `name` resolved to. */
+int asm_symbol_addr(const char *src, const char *name, long *out);
+
 #endif /* TEST_AS_ASM_H */

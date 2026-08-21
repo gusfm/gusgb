@@ -5,9 +5,10 @@
 #include <string.h>
 #include "optab.h"
 
-void parser_init(parser_t *p, lexer_t *lx, symtab_t *st, image_t *im)
+void parser_init(parser_t *p, lexer_t *lx, symtab_t *st, image_t *im, source_set_t *ss)
 {
     p->lx = lx;
+    p->ss = ss;
     p->st = st;
     p->im = im;
     p->cur_global = NULL;
@@ -198,20 +199,26 @@ static int parse_data_item(parser_t *p, int width)
         return image_emit_bytes(p->im, (const uint8_t *)buf, n);
     }
 
-    long pc = image_pc(p->im);
+    size_t off = image_offset(p->im);
     expr_t *e = expr_parse(&p->ps, p->lx, p->cur_global);
     if (e == NULL) {
         p->nerrors++;
         return -1;
     }
     if (width == 1) {
-        return image_emit_patch(p->im, PATCH_U8, e, pc, at.file, at.line, at.col);
+        return image_emit_patch(p->im, PATCH_U8, e, off, at.file, at.line, at.col);
     }
-    return image_emit_patch(p->im, PATCH_U16, e, pc, at.file, at.line, at.col);
+    return image_emit_patch(p->im, PATCH_U16, e, off, at.file, at.line, at.col);
 }
 
 static int parse_data(parser_t *p, int width)
 {
+    section_t *s = image_cur_section(p->im);
+    if (s != NULL && !sect_kind_is_rom(s->kind)) {
+        perror_at(p, ps_peek(&p->ps), "cannot emit data in a %s section; use ds to reserve space",
+                  sect_kind_name(s->kind));
+        return -1;
+    }
     do {
         if (parse_data_item(p, width) != 0) {
             return -1;
@@ -263,6 +270,194 @@ static int parse_ds(parser_t *p)
         }
     }
     return image_reserve(p->im, (size_t)count, (uint8_t)fill);
+}
+
+/* --------------------------------------------------------------- sections */
+
+/* Map a section-kind keyword to its enum, or -1. */
+static int section_kind_of(tok_type_t t)
+{
+    switch ((int)t) {
+        case TOK_KW_ROM0:
+            return SECT_ROM0;
+        case TOK_KW_ROMX:
+            return SECT_ROMX;
+        case TOK_KW_VRAM:
+            return SECT_VRAM;
+        case TOK_KW_SRAM:
+            return SECT_SRAM;
+        case TOK_KW_WRAM0:
+            return SECT_WRAM0;
+        case TOK_KW_WRAMX:
+            return SECT_WRAMX;
+        case TOK_KW_OAM:
+            return SECT_OAM;
+        case TOK_KW_HRAM:
+            return SECT_HRAM;
+        default:
+            return -1;
+    }
+}
+
+/* SECTION "name", KIND [ [addr] ] [, BANK[n]] */
+static int parse_section(parser_t *p)
+{
+    tok_t *name = ps_expect_tok(&p->ps, TOK_STRING);
+    if (name == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    char namebuf[128];
+    size_t namelen = tok_string_decode(name, namebuf, sizeof(namebuf) - 1);
+    namebuf[namelen] = '\0';
+    srcpos_t at = pos_of(name);
+    tok_destroy(name);
+
+    if (!ps_expect(&p->ps, ',')) {
+        p->nerrors++;
+        return -1;
+    }
+
+    tok_t *kindtok = ps_next(&p->ps);
+    int kind = section_kind_of(kindtok->type);
+    if (kind < 0) {
+        perror_at(p, kindtok, "expected a section kind such as ROM0 or WRAM0");
+        tok_destroy(kindtok);
+        return -1;
+    }
+    if (kind == SECT_ROMX) {
+        perror_at(p, kindtok, "ROMX is not supported yet; only ROM0 fits a 32KB ROM");
+        tok_destroy(kindtok);
+        return -1;
+    }
+    tok_destroy(kindtok);
+
+    /* An address in brackets pins the section; without one it floats. */
+    long org = -1;
+    if (ps_accept(&p->ps, '[')) {
+        srcpos_t oat = pos_of(ps_peek(&p->ps));
+        expr_t *e = expr_parse(&p->ps, p->lx, NULL);
+        if (e == NULL) {
+            p->nerrors++;
+            return -1;
+        }
+        expr_eval_t ev;
+        expr_eval_init(&ev, p->st);
+        expr_status_t st = expr_eval(e, &ev, &org);
+        expr_destroy(e);
+        if (st != EXPR_OK) {
+            perror_pos(p, oat, "a section address must be known here");
+            return -1;
+        }
+        if (!ps_expect(&p->ps, ']')) {
+            p->nerrors++;
+            return -1;
+        }
+    }
+
+    /* BANK[n] is accepted so long as it names bank 0. */
+    int bank = 0;
+    if (ps_accept(&p->ps, ',')) {
+        if (!ps_accept(&p->ps, TOK_KW_BANK)) {
+            perror_pos(p, at, "expected BANK after the section address");
+            return -1;
+        }
+        if (!ps_expect(&p->ps, '[')) {
+            p->nerrors++;
+            return -1;
+        }
+        expr_t *e = expr_parse(&p->ps, p->lx, NULL);
+        long v = 0;
+        if (e == NULL) {
+            p->nerrors++;
+            return -1;
+        }
+        expr_eval_t ev;
+        expr_eval_init(&ev, p->st);
+        expr_status_t st = expr_eval(e, &ev, &v);
+        expr_destroy(e);
+        if (st != EXPR_OK || !ps_expect(&p->ps, ']')) {
+            perror_pos(p, at, "a bank number must be known here");
+            return -1;
+        }
+        if (v != 0) {
+            perror_pos(p, at, "bank %ld is not supported yet; only bank 0 fits a 32KB ROM", v);
+            return -1;
+        }
+        bank = (int)v;
+    }
+
+    if (image_new_section(p->im, namebuf, (int)namelen, (sect_kind_t)kind, bank, org, at.file,
+                          at.line) == NULL) {
+        perror_pos(p, at, "could not create section '%s'", namebuf);
+        return -1;
+    }
+    /* Sections reset local-label scope, as they do in rgbasm. */
+    free(p->cur_global);
+    p->cur_global = NULL;
+    return 0;
+}
+
+/* INCBIN "file"[, start[, length]] */
+static int parse_incbin(parser_t *p)
+{
+    tok_t *name = ps_expect_tok(&p->ps, TOK_STRING);
+    if (name == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    char path[512];
+    size_t n = tok_string_decode(name, path, sizeof(path) - 1);
+    path[n] = '\0';
+    srcpos_t at = pos_of(name);
+    const char *from = name->file;
+    tok_destroy(name);
+
+    source_t *src = source_load(p->ss, path, from);
+    if (src == NULL) {
+        perror_pos(p, at, "cannot open binary file '%s'", path);
+        return -1;
+    }
+
+    long start = 0;
+    long length = (long)src->len;
+    if (ps_accept(&p->ps, ',')) {
+        expr_t *e = expr_parse(&p->ps, p->lx, p->cur_global);
+        if (e == NULL) {
+            p->nerrors++;
+            return -1;
+        }
+        expr_eval_t ev;
+        expr_eval_init(&ev, p->st);
+        expr_status_t st = expr_eval(e, &ev, &start);
+        expr_destroy(e);
+        if (st != EXPR_OK) {
+            perror_pos(p, at, "an INCBIN offset must be known here");
+            return -1;
+        }
+        length = (long)src->len - start;
+        if (ps_accept(&p->ps, ',')) {
+            e = expr_parse(&p->ps, p->lx, p->cur_global);
+            if (e == NULL) {
+                p->nerrors++;
+                return -1;
+            }
+            expr_eval_init(&ev, p->st);
+            st = expr_eval(e, &ev, &length);
+            expr_destroy(e);
+            if (st != EXPR_OK) {
+                perror_pos(p, at, "an INCBIN length must be known here");
+                return -1;
+            }
+        }
+    }
+
+    if (start < 0 || length < 0 || (size_t)(start + length) > src->len) {
+        perror_pos(p, at, "INCBIN range %ld+%ld is outside '%s' (%zu bytes)", start, length, path,
+                   src->len);
+        return -1;
+    }
+    return image_emit_bytes(p->im, (const uint8_t *)src->buf + start, (size_t)length);
 }
 
 /* -------------------------------------------------------------- operands */
@@ -502,6 +697,10 @@ static int parse_directive(parser_t *p, tok_t *kw)
             return parse_ds(p);
         case TOK_KW_INCLUDE:
             return parse_include(p);
+        case TOK_KW_INCBIN:
+            return parse_incbin(p);
+        case TOK_KW_SECTION:
+            return parse_section(p);
         case TOK_KW_EXPORT:
         case TOK_KW_GLOBAL:
             return parse_export(p);
@@ -543,6 +742,8 @@ static int is_directive(tok_type_t t)
         case TOK_KW_DL:
         case TOK_KW_DS:
         case TOK_KW_INCLUDE:
+        case TOK_KW_INCBIN:
+        case TOK_KW_SECTION:
         case TOK_KW_EXPORT:
         case TOK_KW_GLOBAL:
         case TOK_KW_DEF:

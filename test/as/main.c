@@ -6,6 +6,7 @@ void lex_test(void);
 void expr_test(void);
 void insn_test(void);
 void directive_test(void);
+void image_test(void);
 
 int main(void)
 {
@@ -13,6 +14,7 @@ int main(void)
     expr_test();
     insn_test();
     directive_test();
+    image_test();
     ut_result();
     return 0;
 }

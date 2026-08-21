@@ -1,27 +1,44 @@
-#ifndef __CART_H__
-#define __CART_H__
+#ifndef GBAS_CART_H
+#define GBAS_CART_H
 
+#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
+
+/*
+ * Cartridge header fixup, applied to a finished ROM image.
+ *
+ * Only the fields a boot ROM actually checks are written: the Nintendo logo
+ * at $0104-$0133, the title, the size and type bytes, and both checksums.
+ * Everything else -- the entry point at $0100-$0103 in particular -- comes
+ * from the source, as it does with rgbfix.
+ */
+
+#define CART_HEADER_START 0x0104
+#define CART_TITLE 0x0134
+#define CART_HEADER_CHECKSUM 0x014d
+#define CART_GLOBAL_CHECKSUM 0x014e
 
 typedef struct {
-    uint8_t title[15];    /* 0x134-0x142: Title */
-    uint8_t cgb;          /* 0x143: $80 = GBC, other = not GBC */
-    uint8_t lcode_new_h;  /* 0x144: licensee code (new) high */
-    uint8_t lcode_new_l;  /* 0x145: licensee code (new) low */
-    uint8_t sgb;          /* 0x146: GB/SGB Indicator */
-    uint8_t cart_type;    /* 0x147: Cartridge type */
-    uint8_t rom_size;     /* 0x148: ROM size */
-    uint8_t ram_size;     /* 0x149: RAM size */
-    uint8_t country_code; /* 0x14a: Country destination Code */
-    uint8_t licensee_old; /* 0x14b: licensee code (old) */
-    uint8_t mask_rom;     /* 0x14c: Mask ROM Version number */
-    uint8_t compl_check;  /* 0x14d: Complement check */
-    uint8_t checksum_h;   /* 0x14e: checksum high */
-    uint8_t checksum_l;   /* 0x14f: checksum low */
-} cart_header_t;
+    const char *title; /* truncated to 15 bytes; NULL leaves it blank */
+    int cgb;           /* $80 dual-mode, $c0 CGB only, 0 for DMG */
+    int sgb;
+    int cart_type;
+    int rom_size; /* size code: 0 = 32KB */
+    int ram_size;
+    int old_licensee;
+    int country_code;
+    int mask_rom;
+} cart_opts_t;
 
-void cart_header_init(cart_header_t *header, const char *title);
-int cart_header_write(cart_header_t *cart, FILE *output);
+void cart_opts_default(cart_opts_t *opts);
 
-#endif /* __CART_H__ */
+/*
+ * Patch the header of `rom` in place. Returns 0 on success, -1 when the image
+ * is too small to hold a header.
+ */
+int cart_fix_header(uint8_t *rom, size_t len, const cart_opts_t *opts);
+
+/* The 48-byte Nintendo logo the boot ROM compares against. */
+extern const uint8_t cart_logo[48];
+
+#endif /* GBAS_CART_H */

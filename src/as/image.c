@@ -137,14 +137,20 @@ long image_pc(image_t *im)
     return section_base(s) + (long)s->len;
 }
 
+size_t image_offset(image_t *im)
+{
+    section_t *s = image_cur_section(im);
+    return s != NULL ? s->len : 0;
+}
+
 /* Bytes a patch of this kind occupies. */
 static size_t patch_size(patch_kind_t kind)
 {
     return kind == PATCH_U16 ? 2 : 1;
 }
 
-int image_emit_patch(image_t *im, patch_kind_t kind, expr_t *e, long pc, const char *file, int line,
-                     int col)
+int image_emit_patch(image_t *im, patch_kind_t kind, expr_t *e, size_t insn_offset,
+                     const char *file, int line, int col)
 {
     section_t *s = image_cur_section(im);
     if (s == NULL) {
@@ -160,7 +166,7 @@ int image_emit_patch(image_t *im, patch_kind_t kind, expr_t *e, long pc, const c
     p->offset = s->len;
     p->kind = kind;
     p->expr = e;
-    p->pc = pc;
+    p->insn_offset = insn_offset;
     p->file = file;
     p->line = line;
     p->col = col;
@@ -218,7 +224,7 @@ static void patch_error(image_t *im, lexer_t *lx, const patch_t *p, const char *
     lexer_error_at(lx, &t, "%s", msg);
 }
 
-static int write_patch(image_t *im, lexer_t *lx, patch_t *p, long v)
+static int write_patch(image_t *im, lexer_t *lx, patch_t *p, long v, long pc)
 {
     uint8_t *at = p->sect->data + p->offset;
 
@@ -242,7 +248,7 @@ static int write_patch(image_t *im, lexer_t *lx, patch_t *p, long v)
 
         case PATCH_S8_PCREL: {
             /* The displacement is measured from the following instruction. */
-            long disp = v - (p->pc + 2);
+            long disp = v - (pc + 2);
             if (disp < -128 || disp > 127) {
                 patch_error(im, lx, p, "jump target is %ld bytes away, out of range for jr", disp);
                 return -1;
@@ -285,8 +291,10 @@ int image_resolve(image_t *im, lexer_t *lx)
 {
     for (patch_t *p = im->patches; p != NULL; p = p->next) {
         expr_eval_t ev;
+        /* The section has an address by now, so the PC is knowable. */
+        long pc = section_base(p->sect) + (long)p->insn_offset;
         expr_eval_init(&ev, im->st);
-        ev.pc = p->pc;
+        ev.pc = pc;
         ev.pc_valid = 1;
         ev.label_addr = label_addr;
 
@@ -300,7 +308,159 @@ int image_resolve(image_t *im, lexer_t *lx)
             patch_error(im, lx, p, "%s", expr_strerror(st));
             continue;
         }
-        write_patch(im, lx, p, v);
+        write_patch(im, lx, p, v, pc);
+    }
+    return im->nerrors;
+}
+
+/* ------------------------------------------------------------- placement */
+
+/*
+ * `float_start` is where an unpinned section may first be placed. For ROM0 it
+ * is $0150 rather than $0000: everything below that is the RST and interrupt
+ * vectors and the cartridge header, which a section has to ask for by address
+ * rather than be given by accident -- and which the header fixup overwrites.
+ */
+/* clang-format off */
+static const struct {
+    long start;
+    long end; /* inclusive */
+    long float_start;
+    const char *name;
+} sect_range[] = {
+    { 0x0000, 0x7fff, 0x0150, "ROM0"  },
+    { 0x4000, 0x7fff, 0x4000, "ROMX"  },
+    { 0x8000, 0x9fff, 0x8000, "VRAM"  },
+    { 0xa000, 0xbfff, 0xa000, "SRAM"  },
+    { 0xc000, 0xcfff, 0xc000, "WRAM0" },
+    { 0xd000, 0xdfff, 0xd000, "WRAMX" },
+    { 0xfe00, 0xfe9f, 0xfe00, "OAM"   },
+    { 0xff80, 0xfffe, 0xff80, "HRAM"  },
+};
+/* clang-format on */
+
+int sect_kind_is_rom(sect_kind_t k)
+{
+    return k == SECT_ROM0 || k == SECT_ROMX;
+}
+
+const char *sect_kind_name(sect_kind_t k)
+{
+    return sect_range[k].name;
+}
+
+static void section_error(image_t *im, lexer_t *lx, const section_t *s, const char *fmt, ...)
+{
+    va_list ap;
+    char msg[256];
+    tok_t t;
+
+    im->nerrors++;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    memset(&t, 0, sizeof(t));
+    t.type = TOK_NUM;
+    t.sval = "";
+    t.file = s->file;
+    t.line = s->line;
+    t.col = 1;
+    lexer_error_at(lx, &t, "%s", msg);
+}
+
+/* Do [a,a+alen) and [b,b+blen) share a byte? */
+static int overlaps(long a, size_t alen, long b, size_t blen)
+{
+    return a < b + (long)blen && b < a + (long)alen;
+}
+
+/*
+ * Place every section of one kind: those with an explicit address first, then
+ * the floating ones into the lowest gap that fits.
+ */
+static void place_kind(image_t *im, lexer_t *lx, sect_kind_t kind)
+{
+    long lo = sect_range[kind].start;
+    long hi = sect_range[kind].end;
+
+    /* Fixed sections: check the range, then check against each other. */
+    for (section_t *s = im->sections; s != NULL; s = s->next) {
+        if (s->kind != kind || s->org < 0) {
+            continue;
+        }
+        if (s->org < lo || s->org + (long)s->len - 1 > hi) {
+            section_error(im, lx, s, "section '%s' at $%04lx does not fit in %s ($%04lx-$%04lx)",
+                          s->name, s->org, sect_kind_name(kind), lo, hi);
+            continue;
+        }
+        for (section_t *o = im->sections; o != s; o = o->next) {
+            if (o->kind != kind || o->org < 0) {
+                continue;
+            }
+            if (overlaps(s->org, s->len, o->org, o->len)) {
+                section_error(im, lx, s, "section '%s' at $%04lx overlaps section '%s' at $%04lx",
+                              s->name, s->org, o->name, o->org);
+                break;
+            }
+        }
+    }
+
+    /* Floating sections: first gap that fits, scanning upwards. */
+    for (section_t *s = im->sections; s != NULL; s = s->next) {
+        if (s->kind != kind || s->org >= 0) {
+            continue;
+        }
+        long at = sect_range[kind].float_start;
+        int placed = 0;
+        while (at + (long)s->len - 1 <= hi) {
+            long next = at;
+            int clash = 0;
+            for (section_t *o = im->sections; o != NULL; o = o->next) {
+                if (o == s || o->kind != kind || o->org < 0) {
+                    continue;
+                }
+                if (overlaps(at, s->len, o->org, o->len)) {
+                    clash = 1;
+                    if (o->org + (long)o->len > next) {
+                        next = o->org + (long)o->len;
+                    }
+                }
+            }
+            if (!clash) {
+                s->org = at;
+                placed = 1;
+                break;
+            }
+            at = next;
+        }
+        if (!placed) {
+            section_error(im, lx, s, "no room for section '%s' (%zu bytes) in %s", s->name, s->len,
+                          sect_kind_name(kind));
+        }
+    }
+}
+
+int image_place(image_t *im, lexer_t *lx)
+{
+    for (int k = SECT_ROM0; k <= SECT_HRAM; ++k) {
+        place_kind(im, lx, (sect_kind_t)k);
+    }
+    return im->nerrors;
+}
+
+int image_write_rom(image_t *im, uint8_t *rom, size_t romlen, lexer_t *lx)
+{
+    for (section_t *s = im->sections; s != NULL; s = s->next) {
+        if (!sect_kind_is_rom(s->kind) || s->len == 0) {
+            continue;
+        }
+        if (s->org < 0 || (size_t)s->org + s->len > romlen) {
+            section_error(im, lx, s, "section '%s' does not fit in a %zu byte ROM", s->name,
+                          romlen);
+            continue;
+        }
+        memcpy(rom + s->org, s->data, s->len);
     }
     return im->nerrors;
 }

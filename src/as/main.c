@@ -2,17 +2,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "cart.h"
 #include "image.h"
 #include "lexer.h"
 #include "parser.h"
 #include "source.h"
 #include "symtab.h"
 
+#define ROM_SIZE 0x8000 /* 32KB: the only size a ROM0-only build needs */
+
 typedef struct {
     const char *infile;
     const char *outfile;
     const char **incdirs;
     int nincdirs;
+    int fix_header;
+    const char *title;
 } params_t;
 
 static void print_help(const char *argv0)
@@ -21,6 +26,8 @@ static void print_help(const char *argv0)
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "\t-o <file>  write the assembled ROM to <file>\n");
     fprintf(stderr, "\t-i <dir>   add <dir> to the INCLUDE search path\n");
+    fprintf(stderr, "\t-g         fix the cartridge header (logo, sizes, checksums)\n");
+    fprintf(stderr, "\t-t <title> ROM title, up to 15 characters (implies -g)\n");
     fprintf(stderr, "\t-h         print this help\n");
 }
 
@@ -34,13 +41,20 @@ static int read_params(int argc, char **argv, params_t *params)
         return -1;
     }
 
-    while ((opt = getopt(argc, argv, "o:i:h")) != -1) {
+    while ((opt = getopt(argc, argv, "o:i:t:gh")) != -1) {
         switch (opt) {
             case 'o':
                 params->outfile = optarg;
                 break;
             case 'i':
                 params->incdirs[params->nincdirs++] = optarg;
+                break;
+            case 'g':
+                params->fix_header = 1;
+                break;
+            case 't':
+                params->title = optarg;
+                params->fix_header = 1;
                 break;
             case 'h':
             default:
@@ -65,24 +79,33 @@ static int read_params(int argc, char **argv, params_t *params)
     return 0;
 }
 
-/* Write every section's bytes at its own address. */
-static int write_output(image_t *im, const char *path)
+static int write_file(const char *path, const uint8_t *rom, size_t len)
 {
     FILE *out = fopen(path, "wb");
     if (out == NULL) {
         fprintf(stderr, "cannot open output file '%s'\n", path);
         return -1;
     }
-    for (section_t *s = im->sections; s != NULL; s = s->next) {
-        if (fseek(out, section_base(s), SEEK_SET) != 0 ||
-            (s->len > 0 && fwrite(s->data, 1, s->len, out) != s->len)) {
-            fprintf(stderr, "cannot write section '%s'\n", s->name);
-            fclose(out);
-            return -1;
-        }
+    if (fwrite(rom, 1, len, out) != len) {
+        fprintf(stderr, "cannot write '%s'\n", path);
+        fclose(out);
+        return -1;
     }
     fclose(out);
     return 0;
+}
+
+/* Derive a ROM title from the output filename, as the old -g flag did. */
+static void title_from_path(const char *path, char *buf, size_t cap)
+{
+    const char *base = strrchr(path, '/');
+    base = base != NULL ? base + 1 : path;
+    size_t n = 0;
+    while (base[n] != '\0' && base[n] != '.' && n + 1 < cap) {
+        buf[n] = base[n];
+        ++n;
+    }
+    buf[n] = '\0';
 }
 
 int gbas(int argc, char **argv);
@@ -121,14 +144,38 @@ int gbas(int argc, char **argv)
     lexer_init(&lx, ss);
     lexer_push_source(&lx, src);
     image_init(&im, st);
-    parser_init(&p, &lx, st, &im);
+    parser_init(&p, &lx, st, &im, ss);
 
+    /*
+     * Parse, give every section an address, then fill in the operands that
+     * could not be evaluated until the addresses were known.
+     */
     int errors = parser_run(&p);
+    errors += image_place(&im, &lx);
     errors += image_resolve(&im, &lx);
 
     if (errors == 0) {
-        ret = write_output(&im, params.outfile);
-    } else {
+        static uint8_t rom[ROM_SIZE];
+        memset(rom, 0, sizeof(rom));
+        errors += image_write_rom(&im, rom, sizeof(rom), &lx);
+
+        if (errors == 0 && params.fix_header) {
+            cart_opts_t opts;
+            char title[16];
+            cart_opts_default(&opts);
+            if (params.title != NULL) {
+                opts.title = params.title;
+            } else {
+                title_from_path(params.outfile, title, sizeof(title));
+                opts.title = title;
+            }
+            cart_fix_header(rom, sizeof(rom), &opts);
+        }
+        if (errors == 0) {
+            ret = write_file(params.outfile, rom, sizeof(rom));
+        }
+    }
+    if (errors != 0) {
         fprintf(stderr, "%d error%s\n", errors, errors == 1 ? "" : "s");
     }
 
