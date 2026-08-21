@@ -96,3 +96,18 @@ add_executable(cpu_test
     test/cpu/main.c
     )
 add_test(cpu_test cpu_test)
+
+# gbas (rewrite in progress): string-based lexer, context stack, RGBDS dialect
+add_library(gbas_new_objs OBJECT
+    src/as/source.c
+    src/as/ctx.c
+    src/as/tok.c
+    src/as/lexer.c
+)
+
+add_executable(as_test
+    $<TARGET_OBJECTS:gbas_new_objs>
+    test/as/lex_test.c
+    test/as/main.c
+    )
+add_test(as_test as_test)
