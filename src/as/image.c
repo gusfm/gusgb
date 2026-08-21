@@ -146,6 +146,9 @@ size_t image_offset(image_t *im)
 /* Bytes a patch of this kind occupies. */
 static size_t patch_size(patch_kind_t kind)
 {
+    if (kind == PATCH_U32) {
+        return 4;
+    }
     return kind == PATCH_U16 ? 2 : 1;
 }
 
@@ -195,13 +198,11 @@ int image_emit_patch(image_t *im, patch_kind_t kind, expr_t *e, size_t insn_offs
 /* ------------------------------------------------------------ resolution */
 
 /* Absolute address of a label symbol, once its section is placed. */
-static long label_addr(const sym_t *s, void *ud)
+static int label_addr(const sym_t *s, void *ud, long *out)
 {
     (void)ud;
-    if (s->sect != NULL) {
-        return section_base(s->sect) + s->offset;
-    }
-    return s->offset;
+    *out = s->sect != NULL ? section_base(s->sect) + s->offset : s->offset;
+    return 0;
 }
 
 static void patch_error(image_t *im, lexer_t *lx, const patch_t *p, const char *fmt, ...)
@@ -244,6 +245,13 @@ static int write_patch(image_t *im, lexer_t *lx, patch_t *p, long v, long pc)
             }
             at[0] = (uint8_t)(v & 0xff);
             at[1] = (uint8_t)((v >> 8) & 0xff);
+            return 0;
+
+        case PATCH_U32:
+            at[0] = (uint8_t)(v & 0xff);
+            at[1] = (uint8_t)((v >> 8) & 0xff);
+            at[2] = (uint8_t)((v >> 16) & 0xff);
+            at[3] = (uint8_t)((v >> 24) & 0xff);
             return 0;
 
         case PATCH_S8_PCREL: {

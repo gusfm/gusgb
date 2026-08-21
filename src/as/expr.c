@@ -303,6 +303,8 @@ const char *expr_strerror(expr_status_t st)
             return "division by zero";
         case EXPR_UNSUPPORTED:
             return "unsupported in this context";
+        case EXPR_UNPLACED:
+            return "the address is not known until sections are placed";
     }
     return "unknown error";
 }
@@ -316,7 +318,15 @@ static expr_status_t eval_symbol(const expr_t *e, expr_eval_t *ev, long *out)
         return EXPR_UNDEFINED;
     }
     if (s->kind == SYM_LABEL) {
-        *out = ev->label_addr != NULL ? ev->label_addr(s, ev->ud) : s->offset;
+        if (ev->label_addr == NULL) {
+            *out = s->offset;
+            return EXPR_OK;
+        }
+        if (ev->label_addr(s, ev->ud, out) != 0) {
+            ev->undef_name = e->name;
+            ev->err_at = e;
+            return EXPR_UNPLACED;
+        }
         return EXPR_OK;
     }
     if (s->kind == SYM_CONST) {

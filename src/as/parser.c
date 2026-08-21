@@ -152,8 +152,52 @@ static int define_label(parser_t *p, const tok_t *name, int exported)
 /* ---------------------------------------------------------- definitions */
 
 /* NAME EQU expr | NAME = expr | NAME SET expr | REDEF NAME = expr */
+/* NAME EQUS "text" -- the text stands in wherever NAME appears. */
+static int parse_string_def(parser_t *p, const tok_t *name, int allow_redef)
+{
+    tok_t *str = ps_expect_tok(&p->ps, TOK_STRING);
+    if (str == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    char buf[1024];
+    size_t n = tok_string_decode(str, buf, sizeof(buf));
+    tok_destroy(str);
+
+    char *full = qualify(p, name);
+    if (full == NULL) {
+        return -1;
+    }
+    sym_t *s = symtab_intern(p->st, full, (int)strlen(full));
+    free(full);
+    if (s == NULL) {
+        return -1;
+    }
+    if (s->defined && !s->redefinable && !allow_redef) {
+        perror_at(p, name, "symbol '%.*s' is already defined", name->len, name->sval);
+        return -1;
+    }
+    free(s->text);
+    s->text = malloc(n + 1);
+    if (s->text == NULL) {
+        return -1;
+    }
+    memcpy(s->text, buf, n);
+    s->text[n] = '\0';
+    s->text_len = n;
+    s->kind = SYM_STRING;
+    s->defined = 1;
+    s->redefinable = 1;
+    s->file = name->file;
+    s->line = name->line;
+    return 0;
+}
+
 static int parse_symbol_def(parser_t *p, const tok_t *name, tok_type_t how, int allow_redef)
 {
+    if (how == TOK_KW_EQUS) {
+        return parse_string_def(p, name, allow_redef);
+    }
     expr_t *e = expr_parse(&p->ps, p->lx, p->cur_global);
     if (e == NULL) {
         p->nerrors++;
@@ -164,15 +208,17 @@ static int parse_symbol_def(parser_t *p, const tok_t *name, tok_type_t how, int 
     expr_eval_init(&ev, p->st);
     long v = 0;
     expr_status_t st = expr_eval(e, &ev, &v);
-    expr_destroy(e);
     if (st != EXPR_OK) {
+        /* ev.undef_name points into the tree, so report before freeing it. */
         if (st == EXPR_UNDEFINED) {
             perror_at(p, name, "undefined symbol '%s' in constant definition", ev.undef_name);
         } else {
             perror_at(p, name, "%s", expr_strerror(st));
         }
+        expr_destroy(e);
         return -1;
     }
+    expr_destroy(e);
 
     char *full = qualify(p, name);
     if (full == NULL) {
@@ -193,6 +239,25 @@ static int parse_symbol_def(parser_t *p, const tok_t *name, tok_type_t how, int 
     s->redefinable = (how != TOK_KW_EQU);
     s->file = name->file;
     s->line = name->line;
+    return 0;
+}
+
+/*
+ * Resolve a label while parsing. A pinned section already knows its address;
+ * one that still floats does not, and saying so beats reporting a
+ * section-relative offset as if it were an address.
+ */
+static int parse_time_label_addr(const sym_t *s, void *ud, long *out)
+{
+    (void)ud;
+    if (s->sect == NULL) {
+        *out = s->offset;
+        return 0;
+    }
+    if (s->sect->org < 0) {
+        return -1;
+    }
+    *out = section_base(s->sect) + s->offset;
     return 0;
 }
 
@@ -220,10 +285,13 @@ static int parse_data_item(parser_t *p, int width)
         return -1;
     }
     expr_fold(e, p->st);
+    patch_kind_t kind = PATCH_U16;
     if (width == 1) {
-        return image_emit_patch(p->im, PATCH_U8, e, off, at.file, at.line, at.col);
+        kind = PATCH_U8;
+    } else if (width == 4) {
+        kind = PATCH_U32;
     }
-    return image_emit_patch(p->im, PATCH_U16, e, off, at.file, at.line, at.col);
+    return image_emit_patch(p->im, kind, e, off, at.file, at.line, at.col);
 }
 
 static int parse_data(parser_t *p, int width)
@@ -255,6 +323,7 @@ static int parse_ds(parser_t *p)
     expr_eval_init(&ev, p->st);
     ev.pc = image_pc(p->im);
     ev.pc_valid = 1;
+    ev.label_addr = parse_time_label_addr;
     long count = 0;
     expr_status_t st = expr_eval(e, &ev, &count);
     expr_destroy(e);
@@ -287,6 +356,103 @@ static int parse_ds(parser_t *p)
     return image_reserve(p->im, (size_t)count, (uint8_t)fill);
 }
 
+/* Defined with the macro layer below. */
+static int const_expr(parser_t *p, srcpos_t at, const char *what, long *out);
+
+/* ------------------------------------------------------- diagnostics */
+
+/*
+ * Print the operands of PRINT/PRINTLN, or build the message for
+ * WARN/FAIL/ASSERT. Strings print literally; expressions print their value.
+ */
+static int print_operands(parser_t *p, FILE *out)
+{
+    if (ps_peek(&p->ps)->type == TOK_EOL || ps_peek(&p->ps)->type == TOK_EOF) {
+        return 0;
+    }
+    do {
+        tok_t *t = ps_peek(&p->ps);
+        if (t->type == TOK_STRING) {
+            tok_t *s = ps_next(&p->ps);
+            char buf[1024];
+            size_t n = tok_string_decode(s, buf, sizeof(buf));
+            tok_destroy(s);
+            fwrite(buf, 1, n, out);
+            continue;
+        }
+        srcpos_t at = pos_of(t);
+        long v = 0;
+        if (const_expr(p, at, "a PRINT operand", &v) != 0) {
+            return -1;
+        }
+        fprintf(out, "%ld", v);
+    } while (ps_accept(&p->ps, ','));
+    return 0;
+}
+
+static int parse_print(parser_t *p, int newline)
+{
+    if (print_operands(p, stdout) != 0) {
+        return -1;
+    }
+    if (newline) {
+        fputc('\n', stdout);
+    }
+    fflush(stdout);
+    return 0;
+}
+
+/* WARN "msg" / FAIL "msg" */
+static int parse_diagnostic(parser_t *p, int fatal)
+{
+    srcpos_t at = pos_of(ps_peek(&p->ps));
+    tok_t *msg = ps_expect_tok(&p->ps, TOK_STRING);
+    if (msg == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    char buf[512];
+    size_t n = tok_string_decode(msg, buf, sizeof(buf) - 1);
+    buf[n] = '\0';
+    tok_destroy(msg);
+
+    if (fatal) {
+        perror_pos(p, at, "%s", buf);
+        return -1;
+    }
+    fprintf(stderr, "%s:%d:%d: warning: %s\n", at.file ? at.file : "<input>", at.line, at.col, buf);
+    return 0;
+}
+
+/* ASSERT condition[, "message"] */
+static int parse_assert(parser_t *p)
+{
+    srcpos_t at = pos_of(ps_peek(&p->ps));
+    long v = 0;
+    if (const_expr(p, at, "an ASSERT condition", &v) != 0) {
+        return -1;
+    }
+
+    char msg[512];
+    msg[0] = '\0';
+    if (ps_accept(&p->ps, ',')) {
+        tok_t *m = ps_expect_tok(&p->ps, TOK_STRING);
+        if (m == NULL) {
+            p->nerrors++;
+            return -1;
+        }
+        size_t n = tok_string_decode(m, msg, sizeof(msg) - 1);
+        msg[n] = '\0';
+        tok_destroy(m);
+    }
+
+    if (v == 0) {
+        perror_pos(p, at, "assertion failed%s%s", msg[0] != '\0' ? ": " : "", msg);
+        return -1;
+    }
+    return 0;
+}
+
 /* ----------------------------------------------------------- macro layer */
 
 /* Evaluate an expression that has to have a value right now. */
@@ -301,17 +467,23 @@ static int const_expr(parser_t *p, srcpos_t at, const char *what, long *out)
     expr_eval_init(&ev, p->st);
     ev.pc = image_pc(p->im);
     ev.pc_valid = 1;
+    ev.label_addr = parse_time_label_addr;
     expr_status_t st = expr_eval(e, &ev, out);
-    expr_destroy(e);
+    /* ev.undef_name points into the tree, so report before destroying it. */
     if (st != EXPR_OK) {
         if (st == EXPR_UNDEFINED) {
             perror_pos(p, at, "%s must be known here ('%s' is undefined)", what, ev.undef_name);
+        } else if (st == EXPR_UNPLACED) {
+            perror_pos(p, at,
+                       "%s must be known here, but '%s' is in a section without a fixed "
+                       "address",
+                       what, ev.undef_name);
         } else {
             perror_pos(p, at, "%s must be known here: %s", what, expr_strerror(st));
         }
-        return -1;
     }
-    return 0;
+    expr_destroy(e);
+    return st == EXPR_OK ? 0 : -1;
 }
 
 /* The rest of the line as raw text, comment stripped. */
@@ -439,6 +611,7 @@ static int parse_macro_call(parser_t *p, sym_t *macro, const tok_t *name)
     ps_skip_rest_of_line(&p->ps);
 
     p->pending = PEND_MACRO_CALL;
+    p->pending_origin_line = name->line;
     p->pending_macro = macro;
     p->pending_args = args;
     p->pending_nargs = nargs;
@@ -454,6 +627,7 @@ static int parse_rept(parser_t *p)
         return -1;
     }
     p->pending = PEND_REPT;
+    p->pending_origin_line = at.line;
     p->pending_count = count;
     return 0;
 }
@@ -510,6 +684,7 @@ static int parse_for(parser_t *p)
         count = 0;
     }
     p->pending = PEND_FOR;
+    p->pending_origin_line = at.line;
     p->pending_count = count;
     p->pending_start = start;
     p->pending_step = step;
@@ -592,6 +767,8 @@ static void flush_pending(parser_t *p)
             p->pending_args = NULL;
             p->pending_nargs = 0;
             set_narg(p, nargs);
+            const char *from_file = lexer_current_file(p->lx);
+            int from_line = p->pending_origin_line;
             if (lexer_push_macro(p->lx, m->text, m->text_len, args, nargs, lexer_next_uniq(p->lx),
                                  m->name) != 0) {
                 for (int i = 0; i < nargs; ++i) {
@@ -599,6 +776,8 @@ static void flush_pending(parser_t *p)
                 }
                 free(args);
                 p->nerrors++;
+            } else {
+                lexer_set_origin(p->lx, from_file, from_line);
             }
             break;
         }
@@ -611,7 +790,10 @@ static void flush_pending(parser_t *p)
                 p->nerrors++;
                 break;
             }
-            lexer_push_rept(p->lx, body, len, (int)p->pending_count, lexer_current_file(p->lx));
+            const char *rf = lexer_current_file(p->lx);
+            int rl = p->pending_origin_line;
+            lexer_push_rept(p->lx, body, len, (int)p->pending_count, rf);
+            lexer_set_origin(p->lx, rf, rl);
             break;
         }
 
@@ -625,8 +807,11 @@ static void flush_pending(parser_t *p)
             }
             char *var = p->pending_name;
             p->pending_name = NULL;
+            const char *ff = lexer_current_file(p->lx);
+            int fl = p->pending_origin_line;
             lexer_push_for(p->lx, body, len, (int)p->pending_count, var, p->pending_start,
-                           p->pending_step, lexer_current_file(p->lx));
+                           p->pending_step, ff);
+            lexer_set_origin(p->lx, ff, fl);
             break;
         }
 
@@ -1085,6 +1270,7 @@ static int parse_include(parser_t *p)
     free(p->pending_include);
     p->pending_include = strdup(path);
     p->pending_include_from = name->file;
+    p->pending_include_line = name->line;
     tok_destroy(name);
     return p->pending_include != NULL ? 0 : -1;
 }
@@ -1098,7 +1284,7 @@ static void flush_pending_include(parser_t *p)
     char *path = p->pending_include;
     p->pending_include = NULL;
 
-    if (lexer_push_file(p->lx, path, p->pending_include_from) != 0) {
+    if (lexer_push_file(p->lx, path, p->pending_include_from, p->pending_include_line) != 0) {
         tok_t t;
         memset(&t, 0, sizeof(t));
         t.type = TOK_STRING;
@@ -1159,6 +1345,16 @@ static int parse_directive(parser_t *p, tok_t *kw)
             return parse_for(p);
         case TOK_KW_SHIFT:
             return parse_shift(p);
+        case TOK_KW_PRINT:
+            return parse_print(p, 0);
+        case TOK_KW_PRINTLN:
+            return parse_print(p, 1);
+        case TOK_KW_WARN:
+            return parse_diagnostic(p, 0);
+        case TOK_KW_FAIL:
+            return parse_diagnostic(p, 1);
+        case TOK_KW_ASSERT:
+            return parse_assert(p);
         case TOK_KW_ENDM:
             perror_at(p, kw, "ENDM without MACRO");
             return -1;
@@ -1179,8 +1375,9 @@ static int parse_directive(parser_t *p, tok_t *kw)
                 return -1;
             }
             tok_t *how = ps_next(&p->ps);
-            if (how->type != TOK_KW_EQU && how->type != '=' && how->type != TOK_SET) {
-                perror_at(p, how, "expected EQU or '=' after the symbol name");
+            if (how->type != TOK_KW_EQU && how->type != '=' && how->type != TOK_SET &&
+                how->type != TOK_KW_EQUS) {
+                perror_at(p, how, "expected EQU, EQUS or '=' after the symbol name");
                 tok_destroy(name);
                 tok_destroy(how);
                 return -1;
@@ -1212,6 +1409,11 @@ static int is_directive(tok_type_t t)
         case TOK_KW_REPT:
         case TOK_KW_FOR:
         case TOK_KW_SHIFT:
+        case TOK_KW_PRINT:
+        case TOK_KW_PRINTLN:
+        case TOK_KW_WARN:
+        case TOK_KW_FAIL:
+        case TOK_KW_ASSERT:
         case TOK_KW_ENDM:
         case TOK_KW_ENDR:
         case TOK_KW_EXPORT:
@@ -1244,7 +1446,8 @@ static int parse_statement(parser_t *p)
                 return -1;
             }
             t = ps_peek(&p->ps);
-        } else if (nx->type == TOK_KW_EQU || nx->type == '=' || nx->type == TOK_SET) {
+        } else if (nx->type == TOK_KW_EQU || nx->type == '=' || nx->type == TOK_SET ||
+                   nx->type == TOK_KW_EQUS) {
             tok_t *name = ps_next(&p->ps);
             tok_t *how = ps_next(&p->ps);
             tok_type_t how_type = how->type;

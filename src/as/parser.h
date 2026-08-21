@@ -41,6 +41,8 @@ typedef struct {
      */
     char *pending_include;
     const char *pending_include_from;
+    int pending_include_line;
+    int pending_origin_line; /* line the deferred push was written on */
 
     /*
      * Anything that switches the lexer to a different source is deferred the

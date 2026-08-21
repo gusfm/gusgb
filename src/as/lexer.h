@@ -35,7 +35,7 @@ int lexer_push_source(lexer_t *l, source_t *src);
  * name, or NULL. Returns 0 on success, -1 if the file cannot be opened or the
  * include depth limit is exceeded.
  */
-int lexer_push_file(lexer_t *l, const char *path, const char *relative_to);
+int lexer_push_file(lexer_t *l, const char *path, const char *relative_to, int from_line);
 
 /* Name of the file currently being read, or NULL when the stack is empty. */
 const char *lexer_current_file(const lexer_t *l);
@@ -55,6 +55,9 @@ void lexer_error_at(lexer_t *l, const tok_t *t, const char *fmt, ...);
  */
 int lexer_push_macro(lexer_t *l, const char *body, size_t len, char **args, int nargs,
                      unsigned uniq, const char *file);
+
+/* Record where the innermost context was pushed from, for tracebacks. */
+void lexer_set_origin(lexer_t *l, const char *file, int line);
 
 /* Push a body to be served `count` times. */
 int lexer_push_rept(lexer_t *l, const char *body, size_t len, int count, const char *file);

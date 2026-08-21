@@ -30,6 +30,10 @@ typedef struct ctx {
     int col;          /* 1-based column */
     const char *file; /* name used in diagnostics; borrowed */
 
+    /* Where in the parent this context was pushed from, for tracebacks. */
+    const char *origin_file;
+    int origin_line;
+
     char **args; /* CTX_MACRO: \1..\9 */
     int nargs;
     unsigned uniq; /* CTX_MACRO: value substituted for \@ */

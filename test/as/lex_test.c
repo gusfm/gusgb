@@ -417,7 +417,7 @@ static int include_test(void)
 
     ASSERT(check(&f, TOK_NOP) == 0);
     ASSERT(check(&f, TOK_EOL) == 0);
-    ASSERT(lexer_push_file(&f.l, "inc.asm", NULL) == 0);
+    ASSERT(lexer_push_file(&f.l, "inc.asm", NULL, 1) == 0);
     ASSERT(strcmp(lexer_current_file(&f.l), "inc.asm") == 0);
     ASSERT(check(&f, TOK_DI) == 0);
     ASSERT(check(&f, TOK_EOL) == 0);
@@ -436,7 +436,7 @@ static int include_missing_test(void)
 {
     lexfix_t f;
     ASSERT(lexfix_init(&f, "nop\n") == 0);
-    ASSERT(lexer_push_file(&f.l, "no_such_file_xyz.inc", NULL) == -1);
+    ASSERT(lexer_push_file(&f.l, "no_such_file_xyz.inc", NULL, 1) == -1);
     /* The stack is untouched, so lexing continues normally. */
     ASSERT(check(&f, TOK_NOP) == 0);
     lexfix_free(&f);

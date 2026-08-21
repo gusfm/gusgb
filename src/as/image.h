@@ -50,6 +50,7 @@ typedef enum {
     PATCH_U8,       /* one byte, 0..255 or -128..127 */
     PATCH_S8_PCREL, /* jr displacement, relative to the next instruction */
     PATCH_U16,      /* two bytes, little endian */
+    PATCH_U32,      /* four bytes, little endian (dl) */
     PATCH_LDH,      /* one byte; accepts $FF00-$FFFF or $00-$FF */
     PATCH_BIT,      /* 3-bit index, ORed into the opcode at bit 3 */
     PATCH_RST,      /* rst target: one of $00,$08,...,$38 */

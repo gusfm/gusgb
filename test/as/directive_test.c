@@ -156,6 +156,70 @@ static int halt_encoding_test(void)
     return 0;
 }
 
+static int equs_test(void)
+{
+    /* A string equate stands in for its text wherever the name appears. */
+    BYTES("DEF Load EQUS \"ld a, $42\"\n"
+          "    Load\n",
+          0x3e, 0x42);
+
+    /* It can supply part of a statement, not just a whole one. */
+    BYTES("DEF Reg EQUS \"b\"\n"
+          "    ld a, Reg\n",
+          0x78);
+
+    /* Without DEF, too. */
+    BYTES("Two EQUS \"nop\\nnop\"\n"
+          "    Two\n",
+          0x00, 0x00);
+    return 0;
+}
+
+static int dl_test(void)
+{
+    /* dl emits four bytes, little endian. */
+    BYTES("dl $12345678\n", 0x78, 0x56, 0x34, 0x12);
+    BYTES("dl 1, 2\n", 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00);
+    return 0;
+}
+
+static int assert_test(void)
+{
+    /* A true assertion emits nothing and is not an error. */
+    BYTES("ASSERT 1 == 1\n"
+          "    nop\n",
+          0x00);
+    BYTES("DEF N EQU 4\n"
+          "ASSERT N == 4, \"N changed\"\n"
+          "    nop\n",
+          0x00);
+
+    ASSERT(insn_err("ASSERT 1 == 2, \"deliberate\"") == 0);
+    ASSERT(insn_err("FAIL \"deliberate\"") == 0);
+    return 0;
+}
+
+static int parse_time_address_test(void)
+{
+    /*
+     * A label in a pinned section has a real address while parsing, so it can
+     * drive an assertion or a ds count.
+     */
+    BYTES("SECTION \"S\", ROM0[$150]\n"
+          "Here:\n"
+          "    nop\n"
+          "ASSERT Here == $150\n",
+          0x00);
+
+    /* A label in a floating section does not, and says so rather than
+     * quietly using a section-relative offset. */
+    ASSERT(insn_err("SECTION \"F\", ROM0\n"
+                    "Here:\n"
+                    "    nop\n"
+                    "ASSERT Here == $150\n") == 0);
+    return 0;
+}
+
 void directive_test(void)
 {
     ut_run(label_test);
@@ -167,4 +231,8 @@ void directive_test(void)
     ut_run(recovery_test);
     ut_run(include_test);
     ut_run(halt_encoding_test);
+    ut_run(equs_test);
+    ut_run(dl_test);
+    ut_run(assert_test);
+    ut_run(parse_time_address_test);
 }

@@ -156,13 +156,25 @@ int lexer_push_source(lexer_t *l, source_t *src)
     return ctx_push(&l->top, CTX_FILE, src->buf, src->buf + src->len, src->name) ? 0 : -1;
 }
 
-int lexer_push_file(lexer_t *l, const char *path, const char *relative_to)
+void lexer_set_origin(lexer_t *l, const char *file, int line)
+{
+    if (l->top != NULL) {
+        l->top->origin_file = file;
+        l->top->origin_line = line;
+    }
+}
+
+int lexer_push_file(lexer_t *l, const char *path, const char *relative_to, int from_line)
 {
     source_t *src = source_load(l->ss, path, relative_to);
     if (src == NULL) {
         return -1;
     }
-    return lexer_push_source(l, src);
+    if (lexer_push_source(l, src) != 0) {
+        return -1;
+    }
+    lexer_set_origin(l, relative_to, from_line);
+    return 0;
 }
 
 const char *lexer_current_file(const lexer_t *l)
@@ -726,7 +738,27 @@ tok_t *lexer_next(lexer_t *l)
             return read_name(l, 1);
         }
         if (is_ident_start(c)) {
-            return read_name(l, 0);
+            tok_t *t = read_name(l, 0);
+            /*
+             * A string equate stands for its text: splice it in and let the
+             * caller see the tokens it produces, as rgbasm does.
+             */
+            if (t != NULL && t->type == TOK_IDENT && l->st != NULL) {
+                sym_t *s = symtab_lookup(l->st, t->sval, t->len);
+                if (s != NULL && s->defined && s->kind == SYM_STRING && s->text != NULL) {
+                    char *text = malloc(s->text_len + 1);
+                    if (text != NULL) {
+                        memcpy(text, s->text, s->text_len);
+                        text[s->text_len] = '\0';
+                        tok_destroy(t);
+                        if (lexer_push_interp(l, text, s->text_len) == 0) {
+                            continue;
+                        }
+                        return make_marker(l, TOK_INVALID);
+                    }
+                }
+            }
+            return t;
         }
 
         /* Multi-character operators -------------------------------------- */
@@ -764,6 +796,9 @@ tok_t *lexer_next(lexer_t *l)
 
 /* ----------------------------------------------------------- diagnostics */
 
+static void lexer_print_caret(const source_t *src, const tok_t *t);
+static void lexer_print_traceback(const lexer_t *l);
+
 void lexer_error_at(lexer_t *l, const tok_t *t, const char *fmt, ...)
 {
     l->nerrors++;
@@ -778,11 +813,21 @@ void lexer_error_at(lexer_t *l, const tok_t *t, const char *fmt, ...)
     va_end(ap);
     fputc('\n', stderr);
 
-    /* Reprint the offending line with a caret, when we can locate it. */
+    /*
+     * Reprint the offending line with a caret when we can locate it. A macro
+     * or REPT body is a copy rather than part of any source buffer, so this
+     * is skipped there -- but the traceback below still runs.
+     */
     source_t *src = source_find_containing(l->ss, t->sval);
-    if (src == NULL) {
-        return;
+    if (src != NULL) {
+        lexer_print_caret(src, t);
     }
+    lexer_print_traceback(l);
+}
+
+/* Show the offending source line with a caret under the column. */
+static void lexer_print_caret(const source_t *src, const tok_t *t)
+{
     const char *line_start = t->sval;
     while (line_start > src->buf && line_start[-1] != '\n') {
         line_start--;
@@ -796,6 +841,33 @@ void lexer_error_at(lexer_t *l, const tok_t *t, const char *fmt, ...)
         fputc(' ', stderr);
     }
     fputs("^\n", stderr);
+}
+
+/*
+ * Walk out through the enclosing contexts so an error inside an include
+ * or a macro says how it was reached, rather than naming a file the reader
+ * never opened.
+ */
+static void lexer_print_traceback(const lexer_t *l)
+{
+    for (const ctx_t *c = l->top; c != NULL && c->prev != NULL; c = c->prev) {
+        switch (c->kind) {
+            case CTX_FILE:
+                fprintf(stderr, "  included from %s:%d\n",
+                        c->origin_file ? c->origin_file : "<input>", c->origin_line);
+                break;
+            case CTX_MACRO:
+                fprintf(stderr, "  in macro %s, invoked at %s:%d\n", c->file ? c->file : "?",
+                        c->origin_file ? c->origin_file : "<input>", c->origin_line);
+                break;
+            case CTX_REPT:
+                fprintf(stderr, "  in a REPT/FOR body started at %s:%d\n",
+                        c->origin_file ? c->origin_file : "<input>", c->origin_line);
+                break;
+            case CTX_INTERP:
+                break;
+        }
+    }
 }
 
 /* ---------------------------------------------------------- raw capture */

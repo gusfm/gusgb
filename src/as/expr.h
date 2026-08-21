@@ -37,6 +37,7 @@ typedef enum {
     EXPR_UNDEFINED, /* a referenced symbol has no value yet */
     EXPR_DIV_ZERO,
     EXPR_UNSUPPORTED, /* e.g. @ outside a section */
+    EXPR_UNPLACED,    /* a label whose section has no address yet */
 } expr_status_t;
 
 typedef struct {
@@ -45,11 +46,12 @@ typedef struct {
     int pc_valid; /* 0 when @ has no meaning here */
 
     /*
-     * Resolves a label symbol to an absolute address. NULL means "use
-     * sym->offset directly", which is what the tests and pre-section phases
-     * want; image.c supplies a real one once sections are placed.
+     * Resolves a label symbol to an absolute address, returning non-zero when
+     * it cannot yet be known -- a label in a section that has not been placed.
+     * NULL means "use sym->offset directly", which is what the unit tests
+     * want; image.c and parser.c supply real ones.
      */
-    long (*label_addr)(const sym_t *s, void *ud);
+    int (*label_addr)(const sym_t *s, void *ud, long *out);
     void *ud;
 
     /* Filled in when evaluation fails. */
