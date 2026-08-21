@@ -146,8 +146,29 @@ gbas -i src/as/examples -g -o white_screen.gb src/as/examples/white_screen.asm
 ### ROM disassembler
 
 ```
-objdump <romfile>
+objdump <romfile> [output.asm]
 ```
+
+Disassembles a ROM into RGBDS assembly (default `out.asm`), pinned at
+`$0000` with a `SECTION` so it reassembles to the same addresses. The
+cartridge header at `$0104-$014F` comes out as `db` data, and `jr` targets
+are written as addresses rather than displacements, so the output round-trips:
+
+```
+objdump game.gb game.asm
+gbas -o rebuilt.gb game.asm
+cmp game.gb rebuilt.gb
+```
+
+`test/test_roundtrip.sh` automates that check over a set of ROMs:
+
+```
+./test/test_roundtrip.sh build/gbas build/objdump roms/*.gb
+```
+
+Disassembly is linear, so bytes that are graphics or tables are decoded as
+though they were instructions. They still reassemble to the same bytes; they
+just do not mean anything as code.
 
 ## Tests
 
