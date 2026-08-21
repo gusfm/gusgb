@@ -14,6 +14,12 @@ void parser_init(parser_t *p, lexer_t *lx, symtab_t *st, image_t *im, source_set
     p->cur_global = NULL;
     p->pending_include = NULL;
     p->pending_include_from = NULL;
+    p->pending = PEND_NONE;
+    p->pending_name = NULL;
+    p->pending_macro = NULL;
+    p->pending_args = NULL;
+    p->pending_nargs = 0;
+    p->cond_depth = 0;
     p->nerrors = 0;
     ps_init(&p->ps, lx);
 }
@@ -23,8 +29,16 @@ void parser_finish(parser_t *p)
     ps_finish(&p->ps);
     free(p->cur_global);
     free(p->pending_include);
+    free(p->pending_name);
+    for (int i = 0; i < p->pending_nargs; ++i) {
+        free(p->pending_args[i]);
+    }
+    free(p->pending_args);
     p->cur_global = NULL;
     p->pending_include = NULL;
+    p->pending_name = NULL;
+    p->pending_args = NULL;
+    p->pending_nargs = 0;
 }
 
 static void perror_at(parser_t *p, const tok_t *t, const char *fmt, ...)
@@ -205,6 +219,7 @@ static int parse_data_item(parser_t *p, int width)
         p->nerrors++;
         return -1;
     }
+    expr_fold(e, p->st);
     if (width == 1) {
         return image_emit_patch(p->im, PATCH_U8, e, off, at.file, at.line, at.col);
     }
@@ -270,6 +285,441 @@ static int parse_ds(parser_t *p)
         }
     }
     return image_reserve(p->im, (size_t)count, (uint8_t)fill);
+}
+
+/* ----------------------------------------------------------- macro layer */
+
+/* Evaluate an expression that has to have a value right now. */
+static int const_expr(parser_t *p, srcpos_t at, const char *what, long *out)
+{
+    expr_t *e = expr_parse(&p->ps, p->lx, p->cur_global);
+    if (e == NULL) {
+        p->nerrors++;
+        return -1;
+    }
+    expr_eval_t ev;
+    expr_eval_init(&ev, p->st);
+    ev.pc = image_pc(p->im);
+    ev.pc_valid = 1;
+    expr_status_t st = expr_eval(e, &ev, out);
+    expr_destroy(e);
+    if (st != EXPR_OK) {
+        if (st == EXPR_UNDEFINED) {
+            perror_pos(p, at, "%s must be known here ('%s' is undefined)", what, ev.undef_name);
+        } else {
+            perror_pos(p, at, "%s must be known here: %s", what, expr_strerror(st));
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/* The rest of the line as raw text, comment stripped. */
+static void rest_of_line(const char *from, const char **start, size_t *len)
+{
+    const char *p = from;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    const char *end = p;
+    int in_string = 0;
+    while (*end != '\0' && *end != '\n') {
+        if (*end == '"') {
+            in_string = !in_string;
+        } else if (*end == ';' && !in_string) {
+            break;
+        }
+        end++;
+    }
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r')) {
+        end--;
+    }
+    *start = p;
+    *len = (size_t)(end - p);
+}
+
+/*
+ * Split a macro argument list on commas that are not inside brackets or a
+ * string. Arguments are raw text; rgbasm substitutes them before parsing.
+ */
+static int split_args(const char *text, size_t len, char **args, int max)
+{
+    int n = 0;
+    size_t i = 0;
+
+    while (i < len && n < max) {
+        int depth = 0;
+        int in_string = 0;
+        size_t start = i;
+        while (i < len) {
+            char ch = text[i];
+            if (ch == '"') {
+                in_string = !in_string;
+            } else if (!in_string) {
+                if (ch == '[' || ch == '(') {
+                    depth++;
+                } else if (ch == ']' || ch == ')') {
+                    depth--;
+                } else if (ch == ',' && depth == 0) {
+                    break;
+                }
+            }
+            i++;
+        }
+        size_t s = start, e = i;
+        while (s < e && (text[s] == ' ' || text[s] == '\t')) {
+            s++;
+        }
+        while (e > s && (text[e - 1] == ' ' || text[e - 1] == '\t')) {
+            e--;
+        }
+        args[n] = malloc(e - s + 1);
+        if (args[n] == NULL) {
+            return n;
+        }
+        memcpy(args[n], text + s, e - s);
+        args[n][e - s] = '\0';
+        n++;
+        if (i < len) {
+            i++; /* skip the comma */
+        }
+    }
+    return n;
+}
+
+/* _NARG reflects the argument count of the invocation in progress. */
+static void set_narg(parser_t *p, long n)
+{
+    sym_t *s = symtab_intern(p->st, "_NARG", 5);
+    if (s != NULL) {
+        s->kind = SYM_CONST;
+        s->value = n;
+        s->defined = 1;
+        s->redefinable = 1;
+    }
+}
+
+/* MACRO Name -- the body is captured once this line has been consumed. */
+static int parse_macro_def(parser_t *p)
+{
+    tok_t *name = ps_next(&p->ps);
+    if (name->type != TOK_IDENT) {
+        perror_at(p, name, "expected a macro name after MACRO");
+        tok_destroy(name);
+        return -1;
+    }
+    free(p->pending_name);
+    p->pending_name = malloc((size_t)name->len + 1);
+    if (p->pending_name != NULL) {
+        memcpy(p->pending_name, name->sval, (size_t)name->len);
+        p->pending_name[name->len] = '\0';
+        p->pending = PEND_MACRO_DEF;
+    }
+    tok_destroy(name);
+    return p->pending_name != NULL ? 0 : -1;
+}
+
+/* A statement whose first word names a macro is an invocation. */
+static int parse_macro_call(parser_t *p, sym_t *macro, const tok_t *name)
+{
+    const char *args_text;
+    size_t args_len;
+    rest_of_line(name->sval + name->len, &args_text, &args_len);
+
+    char **args = calloc(PARSER_MAX_MACRO_ARGS, sizeof(*args));
+    if (args == NULL) {
+        return -1;
+    }
+    int nargs = args_len > 0 ? split_args(args_text, args_len, args, PARSER_MAX_MACRO_ARGS) : 0;
+
+    /*
+     * Leave the end-of-line for the statement loop: it consumes the
+     * terminator and only then is it safe to push the macro body.
+     */
+    ps_skip_rest_of_line(&p->ps);
+
+    p->pending = PEND_MACRO_CALL;
+    p->pending_macro = macro;
+    p->pending_args = args;
+    p->pending_nargs = nargs;
+    return 0;
+}
+
+/* REPT count */
+static int parse_rept(parser_t *p)
+{
+    srcpos_t at = pos_of(ps_peek(&p->ps));
+    long count = 0;
+    if (const_expr(p, at, "a REPT count", &count) != 0) {
+        return -1;
+    }
+    p->pending = PEND_REPT;
+    p->pending_count = count;
+    return 0;
+}
+
+/* FOR var, stop | FOR var, start, stop | FOR var, start, stop, step */
+static int parse_for(parser_t *p)
+{
+    tok_t *var = ps_next(&p->ps);
+    if (var->type != TOK_IDENT) {
+        perror_at(p, var, "expected a variable name after FOR");
+        tok_destroy(var);
+        return -1;
+    }
+    srcpos_t at = pos_of(var);
+    free(p->pending_name);
+    p->pending_name = malloc((size_t)var->len + 1);
+    if (p->pending_name == NULL) {
+        tok_destroy(var);
+        return -1;
+    }
+    memcpy(p->pending_name, var->sval, (size_t)var->len);
+    p->pending_name[var->len] = '\0';
+    tok_destroy(var);
+
+    if (!ps_expect(&p->ps, ',')) {
+        p->nerrors++;
+        return -1;
+    }
+
+    long a = 0, b = 0, step = 1;
+    if (const_expr(p, at, "a FOR bound", &a) != 0) {
+        return -1;
+    }
+    long start = 0, stop = a;
+    if (ps_accept(&p->ps, ',')) {
+        if (const_expr(p, at, "a FOR bound", &b) != 0) {
+            return -1;
+        }
+        start = a;
+        stop = b;
+        if (ps_accept(&p->ps, ',')) {
+            if (const_expr(p, at, "a FOR step", &step) != 0) {
+                return -1;
+            }
+        }
+    }
+    if (step == 0) {
+        perror_pos(p, at, "a FOR step of 0 would never finish");
+        return -1;
+    }
+
+    long count = (stop - start + (step > 0 ? step - 1 : step + 1)) / step;
+    if (count < 0) {
+        count = 0;
+    }
+    p->pending = PEND_FOR;
+    p->pending_count = count;
+    p->pending_start = start;
+    p->pending_step = step;
+    return 0;
+}
+
+/* SHIFT [n] -- drop the first n macro arguments. */
+static int parse_shift(parser_t *p)
+{
+    long n = 1;
+    if (ps_peek(&p->ps)->type != TOK_EOL && ps_peek(&p->ps)->type != TOK_EOF) {
+        srcpos_t at = pos_of(ps_peek(&p->ps));
+        if (const_expr(p, at, "a SHIFT count", &n) != 0) {
+            return -1;
+        }
+    }
+    ctx_t *m = NULL;
+    for (ctx_t *c = p->lx->top; c != NULL; c = c->prev) {
+        if (c->kind == CTX_MACRO) {
+            m = c;
+            break;
+        }
+    }
+    if (m == NULL) {
+        perror_at(p, ps_peek(&p->ps), "SHIFT is only meaningful inside a macro");
+        return -1;
+    }
+    for (long i = 0; i < n && m->nargs > 0; ++i) {
+        free(m->args[0]);
+        memmove(m->args, m->args + 1, (size_t)(m->nargs - 1) * sizeof(*m->args));
+        m->nargs--;
+    }
+    set_narg(p, m->nargs);
+    return 0;
+}
+
+/* Perform whatever context switch the finished statement asked for. */
+static void flush_pending(parser_t *p)
+{
+    pending_kind_t kind = p->pending;
+    p->pending = PEND_NONE;
+
+    switch (kind) {
+        case PEND_NONE:
+            break;
+
+        case PEND_MACRO_DEF: {
+            const char *body;
+            size_t len;
+            if (lexer_capture_block(p->lx, NULL, NULL, "endm", &body, &len) != 0) {
+                fprintf(stderr, "error: macro '%s' has no ENDM\n", p->pending_name);
+                p->nerrors++;
+                break;
+            }
+            sym_t *s = symtab_intern(p->st, p->pending_name, (int)strlen(p->pending_name));
+            if (s == NULL) {
+                break;
+            }
+            if (s->defined) {
+                fprintf(stderr, "error: '%s' is already defined\n", p->pending_name);
+                p->nerrors++;
+                break;
+            }
+            s->kind = SYM_MACRO;
+            s->text = malloc(len + 1);
+            if (s->text == NULL) {
+                break;
+            }
+            memcpy(s->text, body, len);
+            s->text[len] = '\0';
+            s->text_len = len;
+            s->defined = 1;
+            break;
+        }
+
+        case PEND_MACRO_CALL: {
+            sym_t *m = p->pending_macro;
+            char **args = p->pending_args;
+            int nargs = p->pending_nargs;
+            p->pending_args = NULL;
+            p->pending_nargs = 0;
+            set_narg(p, nargs);
+            if (lexer_push_macro(p->lx, m->text, m->text_len, args, nargs, lexer_next_uniq(p->lx),
+                                 m->name) != 0) {
+                for (int i = 0; i < nargs; ++i) {
+                    free(args[i]);
+                }
+                free(args);
+                p->nerrors++;
+            }
+            break;
+        }
+
+        case PEND_REPT: {
+            const char *body;
+            size_t len;
+            if (lexer_capture_block(p->lx, "rept", "for", "endr", &body, &len) != 0) {
+                fprintf(stderr, "error: REPT has no ENDR\n");
+                p->nerrors++;
+                break;
+            }
+            lexer_push_rept(p->lx, body, len, (int)p->pending_count, lexer_current_file(p->lx));
+            break;
+        }
+
+        case PEND_FOR: {
+            const char *body;
+            size_t len;
+            if (lexer_capture_block(p->lx, "rept", "for", "endr", &body, &len) != 0) {
+                fprintf(stderr, "error: FOR has no ENDR\n");
+                p->nerrors++;
+                break;
+            }
+            char *var = p->pending_name;
+            p->pending_name = NULL;
+            lexer_push_for(p->lx, body, len, (int)p->pending_count, var, p->pending_start,
+                           p->pending_step, lexer_current_file(p->lx));
+            break;
+        }
+
+        case PEND_INCLUDE:
+            break;
+    }
+}
+
+/* ---------------------------------------------------- conditionals */
+
+static int cond_active(const parser_t *p)
+{
+    return p->cond_depth == 0 || p->cond[p->cond_depth - 1].active;
+}
+
+/* True when the token opens, continues or closes a conditional. */
+static int is_conditional(tok_type_t t)
+{
+    return t == TOK_KW_IF || t == TOK_KW_ELIF || t == TOK_KW_ELSE || t == TOK_KW_ENDC;
+}
+
+static int parse_conditional(parser_t *p, tok_t *kw)
+{
+    long v = 0;
+
+    switch ((int)kw->type) {
+        case TOK_KW_IF: {
+            if (p->cond_depth >= PARSER_MAX_COND) {
+                perror_at(p, kw, "conditionals nested too deeply");
+                return -1;
+            }
+            int outer = cond_active(p);
+            int taken = 0;
+            if (outer) {
+                srcpos_t at = pos_of(ps_peek(&p->ps));
+                if (const_expr(p, at, "an IF condition", &v) != 0) {
+                    v = 0;
+                }
+                taken = (v != 0);
+            } else {
+                ps_skip_rest_of_line(&p->ps);
+            }
+            p->cond[p->cond_depth].taken = taken;
+            p->cond[p->cond_depth].active = outer && taken;
+            p->cond_depth++;
+            return 0;
+        }
+
+        case TOK_KW_ELIF: {
+            if (p->cond_depth == 0) {
+                perror_at(p, kw, "ELIF without IF");
+                return -1;
+            }
+            cond_t *c = &p->cond[p->cond_depth - 1];
+            int outer = p->cond_depth < 2 || p->cond[p->cond_depth - 2].active;
+            if (outer && !c->taken) {
+                srcpos_t at = pos_of(ps_peek(&p->ps));
+                if (const_expr(p, at, "an ELIF condition", &v) != 0) {
+                    v = 0;
+                }
+                c->active = (v != 0);
+                c->taken = c->active;
+            } else {
+                ps_skip_rest_of_line(&p->ps);
+                c->active = 0;
+            }
+            return 0;
+        }
+
+        case TOK_KW_ELSE: {
+            if (p->cond_depth == 0) {
+                perror_at(p, kw, "ELSE without IF");
+                return -1;
+            }
+            cond_t *c = &p->cond[p->cond_depth - 1];
+            int outer = p->cond_depth < 2 || p->cond[p->cond_depth - 2].active;
+            c->active = outer && !c->taken;
+            c->taken = 1;
+            return 0;
+        }
+
+        case TOK_KW_ENDC:
+            if (p->cond_depth == 0) {
+                perror_at(p, kw, "ENDC without IF");
+                return -1;
+            }
+            p->cond_depth--;
+            return 0;
+
+        default:
+            break;
+    }
+    return -1;
 }
 
 /* --------------------------------------------------------------- sections */
@@ -701,6 +1151,20 @@ static int parse_directive(parser_t *p, tok_t *kw)
             return parse_incbin(p);
         case TOK_KW_SECTION:
             return parse_section(p);
+        case TOK_KW_MACRO:
+            return parse_macro_def(p);
+        case TOK_KW_REPT:
+            return parse_rept(p);
+        case TOK_KW_FOR:
+            return parse_for(p);
+        case TOK_KW_SHIFT:
+            return parse_shift(p);
+        case TOK_KW_ENDM:
+            perror_at(p, kw, "ENDM without MACRO");
+            return -1;
+        case TOK_KW_ENDR:
+            perror_at(p, kw, "ENDR without REPT or FOR");
+            return -1;
         case TOK_KW_EXPORT:
         case TOK_KW_GLOBAL:
             return parse_export(p);
@@ -744,6 +1208,12 @@ static int is_directive(tok_type_t t)
         case TOK_KW_INCLUDE:
         case TOK_KW_INCBIN:
         case TOK_KW_SECTION:
+        case TOK_KW_MACRO:
+        case TOK_KW_REPT:
+        case TOK_KW_FOR:
+        case TOK_KW_SHIFT:
+        case TOK_KW_ENDM:
+        case TOK_KW_ENDR:
         case TOK_KW_EXPORT:
         case TOK_KW_GLOBAL:
         case TOK_KW_DEF:
@@ -788,11 +1258,35 @@ static int parse_statement(parser_t *p)
             int r = define_label(p, name, 0);
             tok_destroy(name);
             return r;
+        } else if (t->type == TOK_IDENT) {
+            /*
+             * An identifier that names a macro invokes it. Nothing else can
+             * start a statement with a bare identifier, so this is checked
+             * after labels and constant definitions.
+             */
+            char namebuf[128];
+            int nlen = t->len < (int)sizeof(namebuf) - 1 ? t->len : (int)sizeof(namebuf) - 1;
+            memcpy(namebuf, t->sval, (size_t)nlen);
+            namebuf[nlen] = '\0';
+            sym_t *sym = symtab_lookup(p->st, namebuf, nlen);
+            if (sym != NULL && sym->defined && sym->kind == SYM_MACRO) {
+                tok_t *name = ps_next(&p->ps);
+                int r = parse_macro_call(p, sym, name);
+                tok_destroy(name);
+                return r;
+            }
         }
     }
 
     if (t->type == TOK_EOL || t->type == TOK_EOF) {
         return 0;
+    }
+
+    if (is_conditional(t->type)) {
+        tok_t *kw = ps_next(&p->ps);
+        int r = parse_conditional(p, kw);
+        tok_destroy(kw);
+        return r;
     }
 
     if (is_directive(t->type)) {
@@ -829,12 +1323,27 @@ int parser_run(parser_t *p)
             continue;
         }
 
+        /*
+         * Inside a false branch only the conditional directives themselves
+         * are honoured; everything else is discarded a line at a time.
+         */
+        if (!cond_active(p)) {
+            if (is_conditional(t->type)) {
+                tok_t *kw = ps_next(&p->ps);
+                parse_conditional(p, kw);
+                tok_destroy(kw);
+            }
+            ps_skip_to_eol(&p->ps);
+            continue;
+        }
+
         if (parse_statement(p) != 0) {
             if (p->nerrors >= PARSER_MAX_ERRORS) {
                 fprintf(stderr, "too many errors, stopping\n");
                 break;
             }
             ps_skip_to_eol(&p->ps);
+            p->pending = PEND_NONE;
             flush_pending_include(p);
             continue;
         }
@@ -850,8 +1359,16 @@ int parser_run(parser_t *p)
             ps_skip_to_eol(&p->ps);
         }
 
-        /* Only now is it safe to switch to a different source. */
+        /*
+         * Only now, with the statement complete and no tokens buffered, is it
+         * safe to switch the lexer to a different source.
+         */
+        flush_pending(p);
         flush_pending_include(p);
+    }
+    if (p->cond_depth > 0) {
+        fprintf(stderr, "error: %d unterminated IF (missing ENDC)\n", p->cond_depth);
+        p->nerrors++;
     }
     return p->nerrors;
 }

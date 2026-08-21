@@ -109,6 +109,7 @@ add_executable(as_test
     test/as/insn_test.c
     test/as/directive_test.c
     test/as/image_test.c
+    test/as/macro_test.c
     test/as/main.c
     )
 add_test(as_test as_test)

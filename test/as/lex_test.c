@@ -305,20 +305,67 @@ static int continuation_test(void)
 static int macro_arg_test(void)
 {
     lexfix_t f;
-    ASSERT(lexfix_init(&f, "ld a, \\1\n.loop\\@\n") == 0);
+
+    /* Outside a macro there is nothing for \\1 to refer to. */
+    ASSERT(lexfix_init(&f, "ld a, \\1\n") == 0);
     ASSERT(check(&f, TOK_LD) == 0);
     ASSERT(check(&f, TOK_A) == 0);
     ASSERT(check(&f, ',') == 0);
-    tok_t *t = lexer_next(&f.l);
-    ASSERT(t->type == TOK_MACRO_ARG);
-    ASSERT(t->ival == 1);
-    tok_destroy(t);
+    ASSERT(check(&f, TOK_INVALID) == 0);
+    lexfix_free(&f);
+
+    /*
+     * Inside one, the argument's text is spliced in and the caller sees its
+     * tokens -- there is no placeholder token to interpret later.
+     */
+    ASSERT(lexfix_init(&f, "") == 0);
+    char **args = calloc(2, sizeof(*args));
+    ASSERT(args != NULL);
+    args[0] = strdup("$42");
+    args[1] = strdup("b");
+    static const char body[] = "ld a, \\1\nld \\2, a\n";
+    ASSERT(lexer_push_macro(&f.l, body, sizeof(body) - 1, args, 2, 7, "macro") == 0);
+    ASSERT(check(&f, TOK_LD) == 0);
+    ASSERT(check(&f, TOK_A) == 0);
+    ASSERT(check(&f, ',') == 0);
+    ASSERT(check_num(&f, 0x42) == 0);
     ASSERT(check(&f, TOK_EOL) == 0);
-    ASSERT(check_str(&f, TOK_LOCAL, ".loop") == 0);
-    t = lexer_next(&f.l);
-    ASSERT(t->type == TOK_MACRO_ARG);
-    ASSERT(t->ival == 0);
-    tok_destroy(t);
+    ASSERT(check(&f, TOK_LD) == 0);
+    ASSERT(check(&f, TOK_B) == 0);
+    ASSERT(check(&f, ',') == 0);
+    ASSERT(check(&f, TOK_A) == 0);
+    lexfix_free(&f);
+    return 0;
+}
+
+static int unique_label_test(void)
+{
+    /* \\@ expands to a per-invocation suffix, so labels inside a macro do
+     * not collide between invocations. */
+    lexfix_t f;
+    ASSERT(lexfix_init(&f, "") == 0);
+    char **args = calloc(1, sizeof(*args));
+    ASSERT(args != NULL);
+    static const char body[] = ".loop\\@\n";
+    ASSERT(lexer_push_macro(&f.l, body, sizeof(body) - 1, args, 0, 3, "macro") == 0);
+    /* The expansion glues to the name: one symbol, not two tokens. */
+    ASSERT(check_str(&f, TOK_LOCAL, ".loop_u3") == 0);
+    lexfix_free(&f);
+    return 0;
+}
+
+static int rept_context_test(void)
+{
+    /* A REPT context serves the same body again until its count runs out. */
+    lexfix_t f;
+    ASSERT(lexfix_init(&f, "") == 0);
+    static const char body[] = "nop\n";
+    ASSERT(lexer_push_rept(&f.l, body, sizeof(body) - 1, 3, "rept") == 0);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT(check(&f, TOK_NOP) == 0);
+        ASSERT(check(&f, TOK_EOL) == 0);
+    }
+    ASSERT(check(&f, TOK_EOF) == 0);
     lexfix_free(&f);
     return 0;
 }
@@ -408,6 +455,8 @@ void lex_test(void)
     ut_run(comment_test);
     ut_run(continuation_test);
     ut_run(macro_arg_test);
+    ut_run(unique_label_test);
+    ut_run(rept_context_test);
     ut_run(position_test);
     ut_run(eof_test);
     ut_run(include_test);

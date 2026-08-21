@@ -73,6 +73,17 @@ expr_status_t expr_eval(const expr_t *e, expr_eval_t *ev, long *out);
 /* Set up an evaluation context with sensible defaults. */
 void expr_eval_init(expr_eval_t *ev, symtab_t *st);
 
+/*
+ * Substitute the current value of every defined constant into the tree and
+ * fold the parts that become literal. Labels, undefined symbols and @ are
+ * left alone, because their values only exist after sections are placed.
+ *
+ * This has to happen where the expression is written, not where the patch is
+ * resolved: a redefinable symbol -- a FOR variable, _NARG, or anything
+ * defined with '=' -- will have moved on by then.
+ */
+void expr_fold(expr_t *e, symtab_t *st);
+
 /* Human-readable form of a status, for diagnostics. */
 const char *expr_strerror(expr_status_t st);
 

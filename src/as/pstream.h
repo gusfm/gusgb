@@ -39,4 +39,10 @@ tok_t *ps_expect_tok(pstream_t *p, tok_type_t type);
 /* Discard tokens through the next end of line (error recovery). */
 void ps_skip_to_eol(pstream_t *p);
 
+/*
+ * Discard tokens up to but NOT including the end of line, leaving the
+ * terminator for the statement loop to consume.
+ */
+void ps_skip_rest_of_line(pstream_t *p);
+
 #endif /* GBAS_PSTREAM_H */

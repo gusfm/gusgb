@@ -450,3 +450,61 @@ expr_status_t expr_eval(const expr_t *e, expr_eval_t *ev, long *out)
     ev->err_at = e;
     return EXPR_UNSUPPORTED;
 }
+
+void expr_fold(expr_t *e, symtab_t *st)
+{
+    if (e == NULL) {
+        return;
+    }
+
+    if (e->kind == EX_SYM) {
+        sym_t *s = symtab_lookup(st, e->name, (int)strlen(e->name));
+        if (s != NULL && s->defined && s->kind == SYM_CONST) {
+            e->kind = EX_NUM;
+            e->num = s->value;
+            free(e->name);
+            e->name = NULL;
+        }
+        return;
+    }
+    if (e->kind == EX_DEF) {
+        sym_t *s = symtab_lookup(st, e->name, (int)strlen(e->name));
+        long v = (s != NULL && s->defined) ? 1 : 0;
+        e->kind = EX_NUM;
+        e->num = v;
+        free(e->name);
+        e->name = NULL;
+        return;
+    }
+
+    expr_fold(e->lhs, st);
+    expr_fold(e->rhs, st);
+
+    /* Collapse a node whose operands are now literal. */
+    if (e->kind == EX_UNARY && e->lhs != NULL && e->lhs->kind == EX_NUM) {
+        expr_eval_t ev;
+        long v = 0;
+        expr_eval_init(&ev, st);
+        if (expr_eval(e, &ev, &v) == EXPR_OK) {
+            expr_destroy(e->lhs);
+            e->lhs = NULL;
+            e->kind = EX_NUM;
+            e->num = v;
+        }
+        return;
+    }
+    if (e->kind == EX_BINARY && e->lhs != NULL && e->rhs != NULL && e->lhs->kind == EX_NUM &&
+        e->rhs->kind == EX_NUM) {
+        expr_eval_t ev;
+        long v = 0;
+        expr_eval_init(&ev, st);
+        if (expr_eval(e, &ev, &v) == EXPR_OK) {
+            expr_destroy(e->lhs);
+            expr_destroy(e->rhs);
+            e->lhs = NULL;
+            e->rhs = NULL;
+            e->kind = EX_NUM;
+            e->num = v;
+        }
+    }
+}

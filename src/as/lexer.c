@@ -15,11 +15,137 @@ void lexer_init(lexer_t *l, source_set_t *ss)
     l->tok_file = NULL;
     l->last_pos = NULL;
     l->quiet = 0;
+    l->st = NULL;
+    l->uniq_counter = 0;
+    l->owned = NULL;
+    l->nowned = 0;
+    l->owned_cap = 0;
+}
+
+/*
+ * Text built by expanding \@ or {sym} inside an identifier cannot be a slice
+ * of any source buffer, so the lexer keeps it alive here for as long as the
+ * tokens that point into it.
+ */
+static const char *lexer_keep(lexer_t *l, const char *text, size_t len)
+{
+    if (l->nowned == l->owned_cap) {
+        size_t cap = l->owned_cap == 0 ? 16 : l->owned_cap * 2;
+        char **p = realloc(l->owned, cap * sizeof(*p));
+        if (p == NULL) {
+            return NULL;
+        }
+        l->owned = p;
+        l->owned_cap = cap;
+    }
+    char *copy = malloc(len + 1);
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    l->owned[l->nowned++] = copy;
+    return copy;
+}
+
+int lexer_at_eof(const lexer_t *l)
+{
+    return l->top == NULL;
+}
+
+unsigned lexer_next_uniq(lexer_t *l)
+{
+    return ++l->uniq_counter;
+}
+
+int lexer_push_macro(lexer_t *l, const char *body, size_t len, char **args, int nargs,
+                     unsigned uniq, const char *file)
+{
+    ctx_t *c = ctx_push(&l->top, CTX_MACRO, body, body + len, file);
+    if (c == NULL) {
+        return -1;
+    }
+    c->args = args;
+    c->nargs = nargs;
+    c->uniq = uniq;
+    return 0;
+}
+
+int lexer_push_rept(lexer_t *l, const char *body, size_t len, int count, const char *file)
+{
+    if (count <= 0) {
+        return 0; /* a zero-iteration REPT contributes nothing */
+    }
+    ctx_t *c = ctx_push(&l->top, CTX_REPT, body, body + len, file);
+    if (c == NULL) {
+        return -1;
+    }
+    c->reps_left = count;
+    return 0;
+}
+
+/* Assign the FOR loop symbol for the iteration about to be served. */
+static void for_set_var(lexer_t *l, ctx_t *c)
+{
+    if (l->st == NULL || c->for_var == NULL) {
+        return;
+    }
+    sym_t *s = symtab_intern(l->st, c->for_var, (int)strlen(c->for_var));
+    if (s != NULL) {
+        s->kind = SYM_CONST;
+        s->value = c->for_cur;
+        s->defined = 1;
+        s->redefinable = 1;
+    }
+}
+
+int lexer_push_for(lexer_t *l, const char *body, size_t len, int count, char *var, long start,
+                   long step, const char *file)
+{
+    if (count <= 0) {
+        free(var);
+        return 0;
+    }
+    ctx_t *c = ctx_push(&l->top, CTX_REPT, body, body + len, file);
+    if (c == NULL) {
+        free(var);
+        return -1;
+    }
+    c->reps_left = count;
+    c->for_var = var;
+    c->for_cur = start;
+    c->for_step = step;
+    for_set_var(l, c);
+    return 0;
+}
+
+/* Push a generated fragment spliced into the token stream. Takes `text`. */
+static int lexer_push_interp(lexer_t *l, char *text, size_t len)
+{
+    ctx_t *c = ctx_push(&l->top, CTX_INTERP, text, text + len, l->top ? l->top->file : NULL);
+    if (c == NULL) {
+        free(text);
+        return -1;
+    }
+    c->owned = text;
+    if (l->top->prev != NULL) {
+        /* Keep reporting positions against the file the fragment came from. */
+        c->line = l->top->prev->line;
+        c->col = l->top->prev->col;
+    }
+    return 0;
 }
 
 void lexer_finish(lexer_t *l)
 {
     ctx_clear(&l->top);
+    for (size_t i = 0; i < l->nowned; ++i) {
+        free(l->owned[i]);
+    }
+    free(l->owned);
+    l->owned = NULL;
+    l->nowned = 0;
+    l->owned_cap = 0;
 }
 
 int lexer_push_source(lexer_t *l, source_t *src)
@@ -243,48 +369,213 @@ static tok_t *read_string(lexer_t *l)
     return make_tok(l, TOK_STRING, start, end);
 }
 
-static tok_t *read_ident(lexer_t *l)
+/* Defined below; both consume source and write the replacement text. */
+static int macro_arg_text(lexer_t *l, char *out, size_t cap, size_t *outlen);
+static int interp_text(lexer_t *l, char *out, size_t cap, size_t *outlen);
+
+/*
+ * Read an identifier, expanding any \1 / \@ / {sym} that appears inside it.
+ * rgbasm glues the expansion to the surrounding characters, so `Wait\@` is
+ * the single symbol `Wait_u1` rather than three tokens. As long as nothing
+ * expands, the token stays a zero-copy slice of the source; when something
+ * does, the assembled name is kept in the lexer's arena.
+ */
+static tok_t *read_name(lexer_t *l, int local)
 {
     const char *start = l->top->p;
-    while (is_ident_char(lex_peek(l, 0))) {
-        lex_advance(l);
+    char buf[512];
+    size_t n = 0;
+    int expanded = 0;
+
+    if (local) {
+        buf[n++] = (char)lex_advance(l); /* '.' */
     }
-    const char *end = l->top->p;
-    int len = (int)(end - start);
-    return make_tok(l, tok_keyword(start, len), start, end);
+
+    for (;;) {
+        int c = lex_peek(l, 0);
+
+        if (is_ident_char(c)) {
+            if (n + 1 < sizeof(buf)) {
+                buf[n++] = (char)lex_advance(l);
+            } else {
+                lex_advance(l);
+            }
+            continue;
+        }
+        if (c == '\\' || c == '{') {
+            size_t len = 0;
+            int ok = (c == '\\') ? macro_arg_text(l, buf + n, sizeof(buf) - n, &len)
+                                 : interp_text(l, buf + n, sizeof(buf) - n, &len);
+            if (ok != 0) {
+                break;
+            }
+            n += len;
+            expanded = 1;
+            continue;
+        }
+        break;
+    }
+
+    if (!expanded) {
+        const char *end = l->top->p;
+        return make_tok(l, local ? TOK_LOCAL : tok_keyword(start, (int)(end - start)), start, end);
+    }
+
+    const char *kept = lexer_keep(l, buf, n);
+    if (kept == NULL) {
+        return make_tok(l, TOK_INVALID, start, l->top->p);
+    }
+    tok_type_t type = local ? TOK_LOCAL : tok_keyword(kept, (int)n);
+    return tok_create(type, kept, kept + n, l->tok_line, l->tok_col, l->tok_file);
 }
 
-/* .localLabel -- the leading dot is part of the name. */
-static tok_t *read_local(lexer_t *l)
+/* The innermost macro invocation, which supplies \1..\9 and \@. */
+static ctx_t *enclosing_macro(lexer_t *l)
 {
-    const char *start = l->top->p;
-    lex_advance(l); /* '.' */
-    while (is_ident_char(lex_peek(l, 0))) {
-        lex_advance(l);
+    for (ctx_t *c = l->top; c != NULL; c = c->prev) {
+        if (c->kind == CTX_MACRO) {
+            return c;
+        }
     }
-    return make_tok(l, TOK_LOCAL, start, l->top->p);
+    return NULL;
 }
 
-/* \1 .. \9 -> ival 1..9;  \@ -> ival 0. */
-static tok_t *read_macro_arg(lexer_t *l)
+/*
+ * Expand \1..\9 or \@ by splicing the argument text in as a new context, so
+ * the caller sees the argument's tokens rather than a placeholder. Returns 0
+ * when something was pushed, -1 when the reference is not usable.
+ */
+static int macro_arg_text(lexer_t *l, char *out, size_t cap, size_t *outlen)
 {
     const char *start = l->top->p;
-    lex_advance(l); /* '\\' */
+    lex_advance(l); /* the backslash */
     int c = lex_peek(l, 0);
-    long index;
+    int index;
+
     if (c >= '1' && c <= '9') {
         index = c - '0';
     } else if (c == '@') {
         index = 0;
     } else {
-        return make_tok(l, TOK_INVALID, start, l->top->p);
+        l->top->p = start; /* not a macro reference after all */
+        return -1;
     }
     lex_advance(l);
-    tok_t *t = make_tok(l, TOK_MACRO_ARG, start, l->top->p);
-    if (t != NULL) {
-        t->ival = index;
+
+    ctx_t *m = enclosing_macro(l);
+    if (m == NULL) {
+        return -1;
     }
-    return t;
+
+    if (index == 0) {
+        int n = snprintf(out, cap, "_u%u", m->uniq);
+        *outlen = n > 0 ? (size_t)n : 0;
+        return 0;
+    }
+
+    /* Referring past the last argument yields nothing, as in rgbasm. */
+    if (index > m->nargs) {
+        *outlen = 0;
+        return 0;
+    }
+    size_t len = strlen(m->args[index - 1]);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(out, m->args[index - 1], len);
+    out[len] = '\0';
+    *outlen = len;
+    return 0;
+}
+
+static int expand_macro_arg(lexer_t *l)
+{
+    char buf[512];
+    size_t len = 0;
+    if (macro_arg_text(l, buf, sizeof(buf), &len) != 0) {
+        return -1;
+    }
+    if (len == 0) {
+        return 0; /* nothing to splice */
+    }
+    char *text = malloc(len + 1);
+    if (text == NULL) {
+        return -1;
+    }
+    memcpy(text, buf, len + 1);
+    return lexer_push_interp(l, text, len);
+}
+
+/*
+ * Expand {sym} / {d:sym} / {x:sym}: the symbol's value, formatted and spliced
+ * into the source. This is why the macro layer cannot be a pass that runs
+ * before assembly -- the value only exists once symbols are known.
+ */
+static int interp_text(lexer_t *l, char *out, size_t cap, size_t *outlen)
+{
+    lex_advance(l); /* '{' */
+
+    char spec = 'd';
+    if (lex_peek(l, 1) == ':') {
+        spec = (char)lex_peek(l, 0);
+        lex_skip(l, 2);
+    }
+
+    char name[128];
+    size_t n = 0;
+    while (lex_peek(l, 0) >= 0 && lex_peek(l, 0) != '}' && lex_peek(l, 0) != '\n' &&
+           n + 1 < sizeof(name)) {
+        name[n++] = (char)lex_advance(l);
+    }
+    name[n] = '\0';
+    if (lex_peek(l, 0) != '}') {
+        return -1;
+    }
+    lex_advance(l); /* '}' */
+
+    if (l->st == NULL || n == 0) {
+        return -1;
+    }
+    sym_t *s = symtab_lookup(l->st, name, (int)n);
+    if (s == NULL || !s->defined) {
+        return -1;
+    }
+
+    int len;
+    if (s->kind == SYM_STRING && s->text != NULL) {
+        len = (int)(s->text_len < cap - 1 ? s->text_len : cap - 1);
+        memcpy(out, s->text, (size_t)len);
+        out[len] = '\0';
+        *outlen = (size_t)len;
+        return 0;
+    }
+    if (spec == 'x') {
+        len = snprintf(out, cap, "%lx", s->value);
+    } else if (spec == 'X') {
+        len = snprintf(out, cap, "%lX", s->value);
+    } else {
+        len = snprintf(out, cap, "%ld", s->value);
+    }
+    *outlen = len > 0 ? (size_t)len : 0;
+    return 0;
+}
+
+static int expand_interpolation(lexer_t *l)
+{
+    char buf[256];
+    size_t len = 0;
+    if (interp_text(l, buf, sizeof(buf), &len) != 0) {
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    char *text = malloc(len + 1);
+    if (text == NULL) {
+        return -1;
+    }
+    memcpy(text, buf, len + 1);
+    return lexer_push_interp(l, text, len);
 }
 
 /* ------------------------------------------------------------ whitespace */
@@ -340,6 +631,12 @@ tok_t *lexer_next(lexer_t *l)
             if (l->top->kind == CTX_REPT && l->top->reps_left > 1) {
                 l->top->reps_left--;
                 l->top->p = l->top->start;
+                l->top->line = 1;
+                l->top->col = 1;
+                if (l->top->for_var != NULL) {
+                    l->top->for_cur += l->top->for_step;
+                    for_set_var(l, l->top);
+                }
                 continue;
             }
             ctx_kind_t kind = l->top->kind;
@@ -350,13 +647,18 @@ tok_t *lexer_next(lexer_t *l)
              * already ended with a newline the terminator was emitted, so
              * suppress the synthetic one and keep exactly one EOL per line.
              */
-            int ended_on_newline = l->top->p > l->top->start && l->top->p[-1] == '\n';
+            /*
+             * Inject a terminator only when this context actually produced
+             * text that did not already end in a newline. An empty context
+             * has no statement to terminate.
+             */
+            int needs_eol = l->top->p > l->top->start && l->top->p[-1] != '\n';
             l->last_pos = l->top->p;
             l->tok_line = l->top->line;
             l->tok_col = l->top->col;
             l->tok_file = l->top->file;
             ctx_pop(&l->top);
-            if (kind != CTX_INTERP && !ended_on_newline) {
+            if (kind != CTX_INTERP && needs_eol) {
                 return make_marker(l, TOK_EOL);
             }
             continue;
@@ -409,13 +711,22 @@ tok_t *lexer_next(lexer_t *l)
             return read_char_literal(l);
         }
         if (c == '\\') {
-            return read_macro_arg(l);
+            if (expand_macro_arg(l) == 0) {
+                continue; /* the argument's own tokens follow */
+            }
+            return make_tok(l, TOK_INVALID, start, l->top->p);
+        }
+        if (c == '{') {
+            if (expand_interpolation(l) == 0) {
+                continue;
+            }
+            return make_tok(l, TOK_INVALID, start, l->top->p);
         }
         if (c == '.' && is_ident_start(c2)) {
-            return read_local(l);
+            return read_name(l, 1);
         }
         if (is_ident_start(c)) {
-            return read_ident(l);
+            return read_name(l, 0);
         }
 
         /* Multi-character operators -------------------------------------- */
@@ -485,4 +796,91 @@ void lexer_error_at(lexer_t *l, const tok_t *t, const char *fmt, ...)
         fputc(' ', stderr);
     }
     fputs("^\n", stderr);
+}
+
+/* ---------------------------------------------------------- raw capture */
+
+/*
+ * The first word of a line, ignoring leading blanks and any label that ends
+ * in a colon. Returns its length, and sets *word to its start.
+ */
+static size_t line_first_word(const char *p, const char *end, const char **word)
+{
+    while (p < end && (*p == ' ' || *p == '\t')) {
+        p++;
+    }
+    const char *w = p;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '_' || *p == '.')) {
+        p++;
+    }
+    /* A label at the start of the line does not hide the directive after it. */
+    if (p < end && *p == ':') {
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t')) {
+            p++;
+        }
+        w = p;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '_')) {
+            p++;
+        }
+    }
+    *word = w;
+    return (size_t)(p - w);
+}
+
+static int word_is(const char *w, size_t len, const char *kw)
+{
+    if (kw == NULL || strlen(kw) != len) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        if (tolower((unsigned char)w[i]) != kw[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int lexer_capture_block(lexer_t *l, const char *open_kw, const char *open_kw2, const char *close_kw,
+                        const char **start, size_t *len)
+{
+    ctx_t *c = l->top;
+    if (c == NULL) {
+        return -1;
+    }
+
+    const char *body = c->p;
+    const char *p = c->p;
+    int depth = 1;
+
+    while (p < c->end) {
+        const char *line = p;
+        const char *eol = p;
+        while (eol < c->end && *eol != '\n') {
+            eol++;
+        }
+
+        const char *word;
+        size_t wlen = line_first_word(line, eol, &word);
+
+        if (word_is(word, wlen, open_kw) || word_is(word, wlen, open_kw2)) {
+            depth++;
+        } else if (word_is(word, wlen, close_kw)) {
+            if (--depth == 0) {
+                *start = body;
+                *len = (size_t)(line - body);
+                /* Resume just past the closing line. */
+                while (c->p < c->end && c->p < eol) {
+                    lex_advance(l);
+                }
+                if (c->p < c->end) {
+                    lex_advance(l); /* the newline */
+                }
+                return 0;
+            }
+        }
+
+        p = eol < c->end ? eol + 1 : c->end;
+    }
+    return -1; /* no closing keyword before the end of the context */
 }

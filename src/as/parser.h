@@ -8,6 +8,23 @@
 #include "symtab.h"
 
 #define PARSER_MAX_ERRORS 20
+#define PARSER_MAX_COND 32
+#define PARSER_MAX_MACRO_ARGS 32
+
+typedef enum {
+    PEND_NONE = 0,
+    PEND_INCLUDE,
+    PEND_MACRO_DEF,  /* capture the body of the macro just named */
+    PEND_MACRO_CALL, /* push a macro body with its arguments bound */
+    PEND_REPT,       /* capture a body and serve it `count` times */
+    PEND_FOR,
+} pending_kind_t;
+
+/* One level of IF/ELIF/ELSE nesting. */
+typedef struct {
+    int taken;  /* a branch of this chain has already been taken */
+    int active; /* statements at this level are being assembled */
+} cond_t;
 
 typedef struct {
     lexer_t *lx;
@@ -24,6 +41,25 @@ typedef struct {
      */
     char *pending_include;
     const char *pending_include_from;
+
+    /*
+     * Anything that switches the lexer to a different source is deferred the
+     * same way: capturing a MACRO or REPT body, and invoking a macro, all
+     * happen once the current statement has been fully consumed.
+     */
+    pending_kind_t pending;
+    char *pending_name; /* macro being defined, or the FOR variable */
+    sym_t *pending_macro;
+    char **pending_args;
+    int pending_nargs;
+    long pending_count;
+    long pending_start;
+    long pending_step;
+
+    /* IF/ELIF/ELSE/ENDC nesting. */
+    cond_t cond[PARSER_MAX_COND];
+    int cond_depth;
+
     int nerrors;
 } parser_t;
 

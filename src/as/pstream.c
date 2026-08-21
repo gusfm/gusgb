@@ -91,3 +91,14 @@ void ps_skip_to_eol(pstream_t *p)
         tok_destroy(ps_next(p));
     }
 }
+
+void ps_skip_rest_of_line(pstream_t *p)
+{
+    for (;;) {
+        tok_t *t = ps_peek(p);
+        if (t->type == TOK_EOF || t->type == TOK_EOL) {
+            return;
+        }
+        tok_destroy(ps_next(p));
+    }
+}

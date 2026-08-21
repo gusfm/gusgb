@@ -142,6 +142,7 @@ int gbas(int argc, char **argv)
     }
 
     lexer_init(&lx, ss);
+    lx.st = st;
     lexer_push_source(&lx, src);
     image_init(&im, st);
     parser_init(&p, &lx, st, &im, ss);

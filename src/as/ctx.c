@@ -30,6 +30,7 @@ void ctx_pop(ctx_t **top)
         free(c->args[i]);
     }
     free(c->args);
+    free(c->for_var);
     free(c->owned);
     free(c);
 }

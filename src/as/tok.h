@@ -20,7 +20,6 @@ typedef enum {
     TOK_LOCAL,         /* .localLabel */
     TOK_NUM,           /* decoded into ival */
     TOK_STRING,        /* raw span between the quotes; decode via tok_string_decode() */
-    TOK_MACRO_ARG,     /* \1 .. \9 -> ival 1..9; \@ -> ival 0 */
 
     /* multi-character operators */
     TOK_SHL,    /* <<  */

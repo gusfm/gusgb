@@ -27,6 +27,7 @@ int as_assemble(const char *src, int quiet, uint8_t *out, size_t outcap, size_t 
 
     lexer_init(&lx, ss);
     lx.quiet = quiet;
+    lx.st = st;
     lexer_push_source(&lx, s);
     symtab_t *symtab = st;
     image_init(&im, symtab);
@@ -135,6 +136,7 @@ static int assemble_full(const char *src, int quiet, uint8_t *rom, size_t romlen
 
     lexer_init(&lx, ss);
     lx.quiet = quiet;
+    lx.st = st;
     lexer_push_source(&lx, s);
     image_init(&im, st);
     parser_init(&p, &lx, st, &im, ss);

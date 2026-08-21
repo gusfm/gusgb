@@ -141,7 +141,6 @@ const char *tok_type_str(tok_type_t type, char *buf, size_t len)
         case TOK_LOCAL:  snprintf(buf, len, "local label"); return buf;
         case TOK_NUM:    snprintf(buf, len, "number"); return buf;
         case TOK_STRING: snprintf(buf, len, "string"); return buf;
-        case TOK_MACRO_ARG: snprintf(buf, len, "macro argument"); return buf;
         case TOK_SHL:    snprintf(buf, len, "'<<'"); return buf;
         case TOK_SHR:    snprintf(buf, len, "'>>'"); return buf;
         case TOK_EQ:     snprintf(buf, len, "'=='"); return buf;

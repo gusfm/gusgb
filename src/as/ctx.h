@@ -36,6 +36,11 @@ typedef struct ctx {
 
     int reps_left; /* CTX_REPT: iterations still to serve */
 
+    /* FOR: the loop symbol is re-assigned before each iteration. */
+    char *for_var;
+    long for_cur;
+    long for_step;
+
     char *owned; /* buffer to free when this context pops, or NULL */
 } ctx_t;
 
