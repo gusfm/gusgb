@@ -77,6 +77,7 @@ gbas [options] -o <output.gb> <input.asm>
 | `-i <dir>` | Add `<dir>` to the `INCLUDE` search path (repeatable) |
 | `-g` | Fix the cartridge header: Nintendo logo, size bytes, both checksums |
 | `-t <title>` | ROM title, up to 15 characters (implies `-g`) |
+| `-C` | Mark the ROM as Game Boy Color (implies `-g`) |
 | `-h` | Print help |
 
 `gbas` accepts [RGBDS](https://rgbds.gbdev.io/) syntax, which is what most
@@ -134,13 +135,50 @@ Supported:
 - **Diagnostics** — `PRINT`, `PRINTLN`, `WARN`, `FAIL`, `ASSERT`.
 
 Not supported yet: ROM banking (`ROMX` and non-zero `BANK` are rejected with
-a message), `CHARMAP`, `LOAD`, `UNION`, and anonymous labels. Output is
-always a 32KB ROM0-only image.
+a message), `ALIGN` (as a directive and as a section attribute), `CHARMAP`,
+`LOAD`, `UNION`, `PUSHS`/`POPS`, `OPT`, `RSSET`/`RB`/`RW`, `PURGE`,
+`SIZEOF`/`STARTOF`, the string functions (`STRLEN`, `STRCAT`, ...), and
+anonymous labels. Output is always a 32KB ROM0-only image.
 
-See `src/as/examples/` for working programs:
+Two consequences worth knowing when writing code for it: a global label needs
+a trailing colon, and nothing is expanded inside a string literal, so
+`PRINTLN "n is ", N` works where `PRINTLN "n is {N}"` prints the braces.
+
+### Examples
+
+`src/as/examples/` holds a ladder of programs, each one drawing something and
+each one using more of the assembler than the last. They share
+`hardware.inc`, a set of register definitions in the style of gbdev's file.
+
+| Example | On screen | Assembler features it adds |
+|---------|-----------|----------------------------|
+| `01-hello.asm` | Two lines of text in a built-in font | `MACRO` arguments, `REPT _NARG` with `SHIFT`, `\@`, `db` strings |
+| `02-scroll.asm` | Diagonally scrolling stripes | nested `FOR`, `{d:sym}` in label names, `dw` pointer table, `HIGH()` |
+| `03-sprites.asm` | Sprites you steer with the D-pad, window status bar | `HRAM` and `OAM` sections, OAM DMA, `EQUS`, `IF`/`ELSE` |
+| `04-interrupts.asm` | Split screen, scrolling top, cycling palette | sections pinned on the `$40`/`$48`/`$60` vectors, `@` arithmetic, `::` |
+| `05-sound.asm` | Four-channel tune with a bar tracking the note | note periods computed with `/`, `dl`, `INCBIN`, `PRINTLN`, `ASSERT` |
+| `06-cgb-palettes.asm` | Colour bands and eight sprite palettes | `-C`, an `RGB` macro, `FOR`-generated palettes |
+| `07-cgb-attributes.asm` | Scrolling colour mosaic, mirrored per quadrant | VRAM bank switching, comparison operators inside data |
+| `08-cgb-dma.asm` | Colour bands animated by DMA, at double speed | `IF`/`ELIF`/`ELSE`, `DEF x =` and `REDEF` |
+
+Build one by hand:
 
 ```
-gbas -i src/as/examples -g -o white_screen.gb src/as/examples/white_screen.asm
+gbas -i src/as/examples -t HELLO -o 01-hello.gb src/as/examples/01-hello.asm
+gusgb 01-hello.gb
+```
+
+The colour ones need `-C`, which sets the header byte that puts the emulator
+in Game Boy Color mode:
+
+```
+gbas -i src/as/examples -C -t MOSAIC -o 07.gb src/as/examples/07-cgb-attributes.asm
+```
+
+Or build all of them at once into `build/examples/`:
+
+```
+cd build && make examples
 ```
 
 ### ROM disassembler
@@ -179,9 +217,11 @@ make
 ctest
 ```
 
-Three test suites: `cart_test` (cartridge/MBC3), `cpu_test` (CPU instructions),
-and `as_test` (the assembler: lexer, expressions, instruction encoding,
-sections and macros).
+Four test suites: `cart_test` (cartridge/MBC3), `cpu_test` (CPU instructions),
+`as_test` (the assembler: lexer, expressions, instruction encoding, sections
+and macros), and `examples_test`, which assembles every program in
+`src/as/examples/` and then round-trips each resulting ROM through `objdump`
+and back, so the examples double as the corpus for the check below.
 
 ## License
 

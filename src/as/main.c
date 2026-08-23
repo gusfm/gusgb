@@ -18,6 +18,7 @@ typedef struct {
     int nincdirs;
     int fix_header;
     const char *title;
+    int cgb;
 } params_t;
 
 static void print_help(const char *argv0)
@@ -28,6 +29,7 @@ static void print_help(const char *argv0)
     fprintf(stderr, "\t-i <dir>   add <dir> to the INCLUDE search path\n");
     fprintf(stderr, "\t-g         fix the cartridge header (logo, sizes, checksums)\n");
     fprintf(stderr, "\t-t <title> ROM title, up to 15 characters (implies -g)\n");
+    fprintf(stderr, "\t-C         mark the ROM as Game Boy Color (implies -g)\n");
     fprintf(stderr, "\t-h         print this help\n");
 }
 
@@ -41,7 +43,7 @@ static int read_params(int argc, char **argv, params_t *params)
         return -1;
     }
 
-    while ((opt = getopt(argc, argv, "o:i:t:gh")) != -1) {
+    while ((opt = getopt(argc, argv, "o:i:t:gCh")) != -1) {
         switch (opt) {
             case 'o':
                 params->outfile = optarg;
@@ -54,6 +56,10 @@ static int read_params(int argc, char **argv, params_t *params)
                 break;
             case 't':
                 params->title = optarg;
+                params->fix_header = 1;
+                break;
+            case 'C':
+                params->cgb = 0xc0;
                 params->fix_header = 1;
                 break;
             case 'h':
@@ -164,6 +170,7 @@ int gbas(int argc, char **argv)
             cart_opts_t opts;
             char title[16];
             cart_opts_default(&opts);
+            opts.cgb = params.cgb;
             if (params.title != NULL) {
                 opts.title = params.title;
             } else {

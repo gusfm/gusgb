@@ -5,3 +5,5 @@ gusgb
 build
 roms
 tags
+*.gb
+*.sav

@@ -113,3 +113,25 @@ add_executable(as_test
     test/as/main.c
     )
 add_test(as_test as_test)
+
+# The examples double as an end-to-end check on the assembler: every one of
+# them has to assemble cleanly, and every resulting ROM has to survive a trip
+# through objdump and back unchanged.
+add_test(NAME examples_test
+    COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_examples.sh
+        ${CMAKE_BINARY_DIR}/gbas
+        ${CMAKE_BINARY_DIR}/objdump
+        ${PROJECT_SOURCE_DIR}/src/as/examples
+        ${CMAKE_BINARY_DIR}/examples
+    )
+
+# Build the example ROMs without running the suite: make examples
+add_custom_target(examples
+    COMMAND bash ${PROJECT_SOURCE_DIR}/test/test_examples.sh
+        ${CMAKE_BINARY_DIR}/gbas
+        ${CMAKE_BINARY_DIR}/objdump
+        ${PROJECT_SOURCE_DIR}/src/as/examples
+        ${CMAKE_BINARY_DIR}/examples
+    DEPENDS gbas objdump
+    COMMENT "Assembling the examples in src/as/examples"
+    )
